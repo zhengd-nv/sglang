@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import enum
 import functools
+import logging
 import os
 import threading
 import time
@@ -49,6 +50,8 @@ from typing import Any, Optional, Sequence
 
 import msgspec
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 # Local bases, peer offsets, strides and page sizes must be multiples of this.
 PAGE_ALIGN_BYTES = 128
@@ -709,11 +712,23 @@ class KvPeerReader:
     ``num_blocks`` is the copy kernel's CTA budget: more blocks copy faster out of a
     peer GPU but take SMs from whatever else runs on the device. On GB200, 64 blocks
     already reach the C2C limit (~210 GB/s) of a host-memory (EGM) source.
+
+    ``debug_check`` (CUDA only, slow) synchronizes the device before and after every
+    batch and compares the resident address tables with their host copies, so a
+    sticky error or a corrupted table is pinned to the batch that met it.
     """
 
-    def __init__(self, device: int, *, num_blocks: int = 64, _ops=None):
+    def __init__(
+        self,
+        device: int,
+        *,
+        num_blocks: int = 64,
+        debug_check: bool = False,
+        _ops=None,
+    ):
         self.device = _checked_int(device, "device")
         _checked_int(num_blocks, "num_blocks", 1)
+        self._debug_check = bool(debug_check)
         self._ops = _ops if _ops is not None else _CudaOps(num_blocks=num_blocks)
         self._stream = self._ops.new_stream(self.device)
         self._ops.warmup(self._stream, load=True)
@@ -1240,11 +1255,15 @@ class KvPeerReader:
                 for buffer_set, table_spans in tables:
                     buffer_set.tables = [(views[p], views[q]) for p, q in table_spans]
                     uploaded.append(buffer_set)
+                if self._debug_check:
+                    self._debug_before_launch(stream, batch, plans, pages, views)
                 for index, (plan, (peer, local)) in enumerate(zip(plans, pages)):
                     self._enqueue_group(
                         stream, batch, index, _views(plan, views[peer], views[local])
                     )
                     batch.keepalive.append(plan.buffer_set.tables)
+                if self._debug_check:
+                    self._debug_after_launch(stream, batch, plans)
             except BaseException as error:
                 for buffer_set in uploaded:  # the upload may never have run
                     buffer_set.tables = None
@@ -1260,6 +1279,62 @@ class KvPeerReader:
                     for event in batch.events:
                         ops.destroy_event(event)
                 raise
+
+    def _debug_describe(self, batch: _Batch, plans) -> str:
+        kind = "read" if plans[0].buffer_set.load else "write"
+        pages = np.concatenate([p.peer_pages for p in plans])
+        span = f"{int(pages.min())}..{int(pages.max())}" if pages.size else "none"
+        return (
+            f"{kind} batch {batch.public.batch_id}: {len(plans)} groups, "
+            f"regions {[r.public.region_id for r in batch.regions]}, peer pages {span}"
+        )
+
+    def _debug_before_launch(self, stream, batch: _Batch, plans, pages, views) -> None:
+        """Raise before launching if the device already holds a sticky error, or if a
+        device-side address table or page list differs from its host copy."""
+        import torch
+
+        try:
+            torch.cuda.synchronize(self.device)
+        except BaseException:
+            logger.error(
+                "kv_peer_read debug: sticky error before launching %s",
+                self._debug_describe(batch, plans),
+            )
+            raise
+        for index, (plan, (peer, local)) in enumerate(zip(plans, pages)):
+            checks = [
+                ("peer pages", views[peer], plan.peer_pages),
+                ("local pages", views[local], plan.local_pages),
+            ]
+            for (_, _, peer_bases, local_bases), (peer_ptrs, local_ptrs) in zip(
+                plan.buffer_set.launches, plan.buffer_set.tables
+            ):
+                checks.append(("peer bases", peer_ptrs, peer_bases))
+                checks.append(("local bases", local_ptrs, local_bases))
+            for name, device_view, host in checks:
+                got = device_view.view(torch.int64).cpu().numpy()
+                if np.array_equal(got, host):
+                    continue
+                bad = int(np.flatnonzero(got != host)[0])
+                plan.buffer_set.tables = None  # upload again on the next use
+                message = (
+                    f"kv_peer_read debug: group {index} {name} differ on the device at "
+                    f"[{bad}]: {int(got[bad]):#x} != {int(host[bad]):#x}; "
+                    f"{self._debug_describe(batch, plans)}"
+                )
+                logger.error(message)
+                raise RuntimeError(message)
+
+    def _debug_after_launch(self, stream, batch: _Batch, plans) -> None:
+        try:
+            stream.synchronize()
+        except BaseException:
+            logger.error(
+                "kv_peer_read debug: sticky error right after %s",
+                self._debug_describe(batch, plans),
+            )
+            raise
 
     def _enqueue_group(self, stream, batch: _Batch, index: int, views) -> None:
         """Launch one group on ``stream``, which must be current, and record its event,

@@ -298,6 +298,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
             "num_blocks",
             "layers_per_group",
             "single_group_bytes",
+            "no_spill",
+            "debug_sync",
+            "offload_rank",
         }
         if set(config) - allowed:
             raise ValueError(
@@ -331,7 +334,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.num_layers = self.pool_group.num_layers
         self.layout = _Layout(self.entries, self.num_layers)
         self.device = self.entries[0].kv_buffer[0].device.index
-        self._init_tp(params)
+        # Debug switch: which TP rank writes the replicated pages (default 0), to move the
+        # write-back copy off TP0 while rank 0 still reads and broadcasts.
+        self._init_tp(params, offload_rank=int(config.get("offload_rank", 0)))
         self.prefix = self._key_prefix(config["namespace"])
         # copy_mode is accepted for old launch configs; kv_peer_read has one copy path.
         self.num_blocks = int(config.get("num_blocks", 64))
@@ -365,6 +370,10 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.fault_dir = config.get("fault_dir")
         # A consumer-only Engine: restores from the store but never offloads to it.
         self.read_only = bool(config.get("read_only", False))
+        # Debug switches: evict the local store instead of spilling through the master,
+        # and have the reader check every batch (slow, see KvPeerReader.debug_check).
+        self.no_spill = bool(config.get("no_spill", False))
+        self.debug_sync = bool(config.get("debug_sync", False))
         self.lease_ttl_ms = config.get("lease_ttl_ms")
         self.secret = (
             Path(config["secret_file"]).read_text().strip()
@@ -383,7 +392,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
             else None
         )
         # One reader per Engine process (its device); every store slab is imported through it.
-        self.reader = KvPeerReader(self.device, num_blocks=self.num_blocks)
+        self.reader = KvPeerReader(
+            self.device, num_blocks=self.num_blocks, debug_check=self.debug_sync
+        )
         self.stores = _Stores()
         self._addresses = {}  # store_id -> configured address (Unix socket for local stores)
         configured = [self._connect(a) for a in addresses]
@@ -478,16 +489,20 @@ class EGMDirectLinker(UnifiedCacheLinker):
             self.broadcaster is not None,
         )
 
-    def _init_tp(self, params):
+    def _init_tp(self, params, offload_rank):
         group = params.attn_tp_cache_group or params.tp_cache_group
         self.tp_group = group
         self.tp_rank, self.tp_size = 0, 1
         if torch.distributed.is_initialized():
             self.tp_rank = torch.distributed.get_rank(group=group)
             self.tp_size = torch.distributed.get_world_size(group=group)
-        # MLA / DSA KV is identical on every rank: rank 0 writes it, every rank may read it.
+        if not 0 <= offload_rank < self.tp_size:
+            raise ValueError(
+                f"EGM offload_rank {offload_rank} is outside TP size {self.tp_size}"
+            )
+        # MLA / DSA KV is identical on every rank: one rank writes it, every rank may read it.
         self.rank_replicated = self.pool_group.rank_replicated
-        self.offload_owner = not self.rank_replicated or self.tp_rank == 0
+        self.offload_owner = not self.rank_replicated or self.tp_rank == offload_rank
 
     def _key_prefix(self, namespace):
         schema = [
@@ -1101,6 +1116,8 @@ class EGMDirectLinker(UnifiedCacheLinker):
         """(store id, evict) attempts in order; None means "ask the master where"."""
         if self.master is None:
             return [(self.write_id, True)]
+        if self.no_spill:
+            return [(self.write_id, False), (self.write_id, True)]
         # Fill free space anywhere in the domain before evicting the local store.
         return [(self.write_id, False), (None, False), (self.write_id, True)]
 
