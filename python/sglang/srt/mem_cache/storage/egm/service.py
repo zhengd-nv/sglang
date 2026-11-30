@@ -17,6 +17,9 @@ the same NVLink domain.
   caller can recompute. The client checks the deadline after its copy lands.
 * Eviction: LRU over committed, unpinned objects of the requested slot size, only
   when the slab has no free slot. Pins and in-flight writes are never evicted.
+  With ``--lru-order batch`` (default) every call touches its keys tail first, so a
+  prefix's head ends newest and eviction takes the tails of shared prefixes first;
+  ``prefix`` touches them in key order, which ages the head first.
 * Directory (optional): with ``--master`` the service registers with the domain
   master (``master.py``) and reports the keys it commits and evicts, so Engines
   find pages with one master lookup instead of asking every store.
@@ -85,8 +88,12 @@ class SlotStore:
         write_ttl_ms=WRITE_TTL_MS,
         quarantine_ms=QUARANTINE_MS,
         clock=time.monotonic,
+        lru_order="batch",
     ):
+        if lru_order not in ("batch", "prefix"):
+            raise ValueError(f"lru_order must be batch or prefix, got {lru_order!r}")
         self.region = region
+        self.tail_first = lru_order == "batch"
         self.capacity = capacity
         self.lease_ttl, self.write_ttl, self.quarantine_s = (
             lease_ttl_ms / 1e3,
@@ -100,7 +107,8 @@ class SlotStore:
         self.objects = OrderedDict()  # key -> (offset, size); oldest first
         self.pins = Counter()  # key -> active reader leases
         self.leases = {}  # token -> (keys, deadline)
-        self.writes = {}  # token -> ([(key, offset, size)], deadline)
+        # token -> ([(key, offset, size)], deadline, keys already held, in key order)
+        self.writes = {}
         self.reserved = set()  # keys being written
         self.quarantine = []  # (reusable_at, size, offset)
         self.stats = Counter()
@@ -108,6 +116,9 @@ class SlotStore:
         self._changes = None
 
     # ---- allocation ----
+
+    def _touch_order(self, keys):
+        return reversed(keys) if self.tail_first else keys
 
     def _changed(self, key, held):
         if self._changes is not None:
@@ -137,10 +148,12 @@ class SlotStore:
         token, offsets, entries = uuid.uuid4().hex, [], []
         ttl = self.write_ttl if ttl_ms is None else ttl_ms / 1e3
         with self.lock:
+            # Touch held keys before taking slots, so this call never evicts its own prefix.
+            held = [key for key in keys if key in self.objects]
+            for key in self._touch_order(held):
+                self.objects.move_to_end(key)
             for key in keys:
                 if key in self.objects or key in self.reserved:
-                    if key in self.objects:
-                        self.objects.move_to_end(key)
                     self.stats["put_dedup"] += 1
                     offsets.append(EXISTS)
                     continue
@@ -154,25 +167,31 @@ class SlotStore:
                 offsets.append(offset)
             self.stats["put_new"] += len(entries)
             if entries:
-                self.writes[token] = (entries, self.clock() + ttl)
+                self.writes[token] = (entries, self.clock() + ttl, held)
         return token, offsets, int(ttl * 1e3)
 
     def commit(self, token):
         with self.lock:
-            entries, _ = self.writes.pop(token, (None, None))
+            entries, _, held = self.writes.pop(token, (None, None, None))
             if entries is None:
                 self.stats["commit_expired"] += 1
                 raise KeyError("reservation expired or unknown")
-            for key, offset, size in entries:
+            for key, offset, size in self._touch_order(entries):
                 self.reserved.discard(key)
                 self.objects[key] = (offset, size)
                 self._changed(key, True)
                 self.stats["committed"] += 1
+            # The new tail landed after the alloc touched the held head; touch the head
+            # again so it stays newest. Prefix order keeps the old behaviour (tail newest).
+            if self.tail_first:
+                for key in reversed(held):
+                    if key in self.objects:
+                        self.objects.move_to_end(key)
 
     def abort(self, token, quarantine=False):
         """quarantine=True when the client may still have a copy in flight (expiry, lost connection)."""
         with self.lock:
-            entries, _ = self.writes.pop(token, ((), None))
+            entries, _, _ = self.writes.pop(token, ((), None, None))
             now = self.clock()
             for key, offset, size in entries:
                 self.reserved.discard(key)
@@ -199,7 +218,7 @@ class SlotStore:
                 return None
             token = uuid.uuid4().hex
             unique = list(dict.fromkeys(keys))
-            for key in unique:
+            for key in self._touch_order(unique):
                 self.pins[key] += 1
                 self.objects.move_to_end(key)
             self.leases[token] = (unique, self.clock() + ttl)
@@ -236,7 +255,9 @@ class SlotStore:
                 keys, _ = self.leases.pop(token)
                 self._unpin(keys)
                 self.stats["lease_expired"] += 1
-            expired = [t for t, (_, deadline) in self.writes.items() if deadline <= now]
+            expired = [
+                t for t, (_, deadline, _) in self.writes.items() if deadline <= now
+            ]
         for token in expired:
             self.abort(token, quarantine=True)
             self.stats["write_expired"] += 1
@@ -745,6 +766,12 @@ def main():
     p.add_argument("--lease-ttl-ms", type=int, default=LEASE_TTL_MS)
     p.add_argument("--write-ttl-ms", type=int, default=WRITE_TTL_MS)
     p.add_argument("--quarantine-ms", type=int, default=QUARANTINE_MS)
+    p.add_argument(
+        "--lru-order",
+        choices=["batch", "prefix"],
+        default="batch",
+        help="order a call touches its keys in: batch = tail first (prefix head newest)",
+    )
     p.add_argument("--ready", help="write a JSON file once listening")
     p.add_argument(
         "--stats-out", help="write final stats JSON here on SIGTERM / SIGINT"
@@ -774,7 +801,12 @@ def main():
     epoch = uuid.uuid4().hex
     exports = _SlabExports(slab=slab, exporter=KvPeerExporter(device), epoch=epoch)
     store = SlotStore(
-        slab, capacity, args.lease_ttl_ms, args.write_ttl_ms, args.quarantine_ms
+        slab,
+        capacity,
+        args.lease_ttl_ms,
+        args.write_ttl_ms,
+        args.quarantine_ms,
+        lru_order=args.lru_order,
     )
     secret = open(args.secret_file).read().strip() if args.secret_file else None
     servers = []
