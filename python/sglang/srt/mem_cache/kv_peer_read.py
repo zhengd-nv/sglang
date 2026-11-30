@@ -8,7 +8,8 @@ descriptor bytes to one reader. The reader (:class:`KvPeerReader`) imports it
 read-only and gathers pages into its own, borrowed, destination buffers with a
 page-index kernel on a private stream. A lease the owner exported writable may be
 imported writable; the reader then also scatters pages of its own buffers into it,
-on a second private stream, so a long write never delays a read.
+on a second private stream, so a long write never delays a read. Writes can go
+through the copy engines instead of the kernel (``copy_engine_writes``).
 
 Contract:
 
@@ -213,6 +214,14 @@ class _CudaOps:
         self._drv = driver
         self._num_blocks = num_blocks
         self._kernels = {}  # load -> compiled copy, set by warmup()
+        self._copy_attrs = driver.CUmemcpyAttributes()
+        self._copy_attrs.srcAccessOrder = (
+            driver.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+        )
+        # A hint, not a guarantee: the driver may still pick an SM copy.
+        self._copy_attrs.flags = int(
+            driver.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE
+        )
         self.not_ready = int(driver.CUresult.CUDA_ERROR_NOT_READY)
         self._sticky = {
             int(getattr(driver.CUresult, name))
@@ -353,6 +362,24 @@ class _CudaOps:
             page_bytes,
             page_bytes,
         )
+
+    def copy(self, srcs: np.ndarray, dsts: np.ndarray, sizes: np.ndarray) -> None:
+        """Enqueue byte copies on the current stream, all in one cuMemcpyBatchAsync."""
+        import torch
+
+        drv = self._drv
+        err = drv.cuMemcpyBatchAsync(
+            [drv.CUdeviceptr(address) for address in dsts.tolist()],
+            [drv.CUdeviceptr(address) for address in srcs.tolist()],
+            sizes.tolist(),
+            sizes.size,
+            [self._copy_attrs],
+            [0],
+            1,
+            torch.cuda.current_stream().cuda_stream,
+        )[0]
+        if err != drv.CUresult.CUDA_SUCCESS:
+            raise PeerReadError(f"cuMemcpyBatchAsync: {err}")
 
     def new_event(self, stream):
         """An event in ``stream``'s context, whatever context is current."""
@@ -716,6 +743,10 @@ class KvPeerReader:
     ``debug_check`` (CUDA only, slow) synchronizes the device before and after every
     batch and compares the resident address tables with their host copies, so a
     sticky error or a corrupted table is pinned to the batch that met it.
+
+    ``copy_engine_writes`` copies writes with the copy engines, one driver call per
+    group with one copy per buffer and page, so a write takes no SMs from the
+    forward that runs beside it; the host builds every copy inside ``write``.
     """
 
     def __init__(
@@ -724,11 +755,13 @@ class KvPeerReader:
         *,
         num_blocks: int = 64,
         debug_check: bool = False,
+        copy_engine_writes: bool = False,
         _ops=None,
     ):
         self.device = _checked_int(device, "device")
         _checked_int(num_blocks, "num_blocks", 1)
         self._debug_check = bool(debug_check)
+        self._copy_engine_writes = bool(copy_engine_writes)
         self._ops = _ops if _ops is not None else _CudaOps(num_blocks=num_blocks)
         self._stream = self._ops.new_stream(self.device)
         self._ops.warmup(self._stream, load=True)
@@ -1239,7 +1272,7 @@ class KvPeerReader:
     def _enqueue(self, batch: _Batch, plans, producer_stream, stream) -> None:
         """Everything that may allocate or sync happens here, before any group is enqueued."""
         ops = self._ops
-        meta, spans, pages, tables = _pack(plans)
+        copies = self._copy_engine_writes and not plans[0].buffer_set.load
         batch.recorded = [False] * len(plans)
         uploaded = []
         with ops.current(stream):
@@ -1250,18 +1283,11 @@ class KvPeerReader:
                     )
                 if producer_stream is not None:
                     ops.wait_stream(stream, producer_stream)
-                keepalive, views = ops.stage(stream, meta, spans)
-                batch.keepalive.append(keepalive)
-                for buffer_set, table_spans in tables:
-                    buffer_set.tables = [(views[p], views[q]) for p, q in table_spans]
-                    uploaded.append(buffer_set)
-                if self._debug_check:
-                    self._debug_before_launch(stream, batch, plans, pages, views)
-                for index, (plan, (peer, local)) in enumerate(zip(plans, pages)):
-                    self._enqueue_group(
-                        stream, batch, index, _views(plan, views[peer], views[local])
-                    )
-                    batch.keepalive.append(plan.buffer_set.tables)
+                if copies:
+                    for index, plan in enumerate(plans):
+                        self._enqueue_group(stream, batch, index, copy=_copies(plan))
+                else:
+                    self._enqueue_launches(stream, batch, plans, uploaded)
                 if self._debug_check:
                     self._debug_after_launch(stream, batch, plans)
             except BaseException as error:
@@ -1279,6 +1305,22 @@ class KvPeerReader:
                     for event in batch.events:
                         ops.destroy_event(event)
                 raise
+
+    def _enqueue_launches(self, stream, batch: _Batch, plans, uploaded) -> None:
+        """Upload the batch's metadata, then launch the copy kernel per group."""
+        meta, spans, pages, tables = _pack(plans)
+        keepalive, views = self._ops.stage(stream, meta, spans)
+        batch.keepalive.append(keepalive)
+        for buffer_set, table_spans in tables:
+            buffer_set.tables = [(views[p], views[q]) for p, q in table_spans]
+            uploaded.append(buffer_set)
+        if self._debug_check:
+            self._debug_before_launch(stream, batch, plans, pages, views)
+        for index, (plan, (peer, local)) in enumerate(zip(plans, pages)):
+            self._enqueue_group(
+                stream, batch, index, _views(plan, views[peer], views[local])
+            )
+            batch.keepalive.append(plan.buffer_set.tables)
 
     def _debug_describe(self, batch: _Batch, plans) -> str:
         kind = "read" if plans[0].buffer_set.load else "write"
@@ -1336,10 +1378,14 @@ class KvPeerReader:
             )
             raise
 
-    def _enqueue_group(self, stream, batch: _Batch, index: int, views) -> None:
+    def _enqueue_group(
+        self, stream, batch: _Batch, index: int, views=(), copy=None
+    ) -> None:
         """Launch one group on ``stream``, which must be current, and record its event,
         even when a launch raised, so the event covers whatever did get enqueued."""
         try:
+            if copy is not None:
+                self._ops.copy(*copy)
             for view in views:
                 self._ops.launch(view)
         finally:
@@ -1408,6 +1454,16 @@ def _launches(by_shape):
         (page_bytes, stride, np.asarray(peers, np.int64), np.asarray(locals_, np.int64))
         for (page_bytes, stride), (peers, locals_) in by_shape.items()
     ]
+
+
+def _copies(plan: _GroupPlan):
+    """(sources, destinations, sizes) of a write group: one copy per buffer and page."""
+    srcs, dsts, sizes = [], [], []
+    for page_bytes, stride, peer_bases, local_bases in plan.buffer_set.launches:
+        srcs.append((local_bases[:, None] + plan.local_pages * page_bytes).ravel())
+        dsts.append((peer_bases[:, None] + plan.peer_pages * stride).ravel())
+        sizes.append(np.full(srcs[-1].size, page_bytes, dtype=np.int64))
+    return np.concatenate(srcs), np.concatenate(dsts), np.concatenate(sizes)
 
 
 def _views(plan: _GroupPlan, peer_pages, local_pages):

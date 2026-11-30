@@ -179,6 +179,13 @@ class TestKvPeerReadCuda(CustomTestCase):
         """Host-memory (HOST_NUMA) slab of page objects: reads take each buffer's item
         at the object stride, layer by layer; writes put local pages into slots
         and touch no other byte, which the owner checks in its own mapping."""
+        self._egm_page_objects(copy_engine_writes=False)
+
+    def test_egm_page_objects_written_by_the_copy_engines(self):
+        """The same check with writes on cuMemcpyBatchAsync instead of the kernel."""
+        self._egm_page_objects(copy_engine_writes=True)
+
+    def _egm_page_objects(self, *, copy_engine_writes):
         from sglang.srt.mem_cache.kv_peer_read import (
             KvPeerReader,
             PeerBuffer,
@@ -201,7 +208,9 @@ class TestKvPeerReadCuda(CustomTestCase):
                     raise RuntimeError(reason)
                 self.skipTest(reason)
             numa, read_lease, write_lease = hello
-            reader = KvPeerReader(1, num_blocks=16)
+            reader = KvPeerReader(
+                1, num_blocks=16, copy_engine_writes=copy_engine_writes
+            )
             ro = reader.import_region(PeerRegionDescriptor.from_bytes(read_lease))
             rw = reader.import_region(
                 PeerRegionDescriptor.from_bytes(write_lease), writable=True

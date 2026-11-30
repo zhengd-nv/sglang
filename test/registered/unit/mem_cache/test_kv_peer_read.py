@@ -45,6 +45,8 @@ class FakeOps:
         self.log = []
         self.launches = 0
         self.fail_launch_at = None
+        self.copies = 0
+        self.fail_copy = False
         self.event_codes = {}  # event -> error code reported instead of completion
         self.sync_code = OK
         self.fail_record = False
@@ -127,6 +129,14 @@ class FakeOps:
                 at_peer, at_local = peer + pp * stride, local + lp * page_bytes
                 copy = (at_peer, at_local) if load else (at_local, at_peer)
                 self.pending.append((*copy, page_bytes))
+
+    def copy(self, srcs, dsts, sizes):
+        if self.fail_copy:
+            raise RuntimeError("copy failed")
+        self.copies += 1
+        self.log.append("copy")
+        for src, dst, n in zip(srcs.tolist(), dsts.tolist(), sizes.tolist()):
+            self.pending.append((src, dst, n))
 
     def new_event(self, stream):
         if self.fail_event_at == self.num_events:
@@ -854,6 +864,35 @@ class TestWrites(PageObjectTestBase):
         with self.assertRaises(ValueError):  # a slot past the region
             self.reader.write([self.write_group(region, [0], [self.SLOTS])])
         self.assertEqual(self.ops.launches, 0)
+
+    def test_copy_engine_writes_land_the_same_bytes_without_the_kernel(self):
+        """The copy-engine path is the scatter kernel's address math done on the host:
+        every slot item and every gap byte must come out as the kernel leaves them."""
+        self.fill_local()
+        region = self.import_slab(writable=True)
+        batch = self.reader.write([self.write_group(region, [2, 5], [3, 0])])
+        self.reader.wait(batch)
+        expected = bytes(self.ops.allocs[self.slab][0])
+        self.setUp()
+        self.reader = KvPeerReader(READER_DEV, copy_engine_writes=True, _ops=self.ops)
+        self.fill_local()
+        region = self.import_slab(writable=True)
+        self.reader.read([self.read_group(region, [1], [4])])
+        batch = self.reader.write([self.write_group(region, [2, 5], [3, 0])])
+        self.assertEqual(self.reader.wait(batch).state, ReadState.SUCCESS)
+        self.assertEqual(bytes(self.ops.allocs[self.slab][0]), expected)
+        self.assertEqual((self.ops.launches, self.ops.copies), (1, 1))  # the read
+
+    def test_a_failed_copy_engine_enqueue_drains_and_keeps_the_reader(self):
+        self.reader = KvPeerReader(READER_DEV, copy_engine_writes=True, _ops=self.ops)
+        self.fill_local()
+        region = self.import_slab(writable=True)
+        self.ops.fail_copy = True
+        with self.assertRaises(RuntimeError):
+            self.reader.write([self.write_group(region, [0], [1])])
+        self.ops.fail_copy = False
+        batch = self.reader.write([self.write_group(region, [0], [1])])
+        self.assertEqual(self.reader.wait(batch).state, ReadState.SUCCESS)
 
     def test_reads_and_writes_run_on_separate_streams(self):
         """A long write-through must not delay a later read: each direction has its

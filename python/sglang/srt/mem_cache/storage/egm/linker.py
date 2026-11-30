@@ -307,6 +307,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             "layers_per_group",
             "single_group_bytes",
             "no_spill",
+            "write_copy_engine",
             "debug_sync",
             "offload_rank",
         }
@@ -400,8 +401,13 @@ class EGMDirectLinker(UnifiedCacheLinker):
             else None
         )
         # One reader per Engine process (its device); every store slab is imported through it.
+        # Write-throughs on the copy engines take no SMs from the forward beside them.
+        self.write_copy_engine = bool(config.get("write_copy_engine", False))
         self.reader = KvPeerReader(
-            self.device, num_blocks=self.num_blocks, debug_check=self.debug_sync
+            self.device,
+            num_blocks=self.num_blocks,
+            debug_check=self.debug_sync,
+            copy_engine_writes=self.write_copy_engine,
         )
         self.stores = _Stores()
         self._addresses = {}  # store_id -> configured address (Unix socket for local stores)
@@ -482,6 +488,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             broadcast=self.broadcaster is not None,
             data_plane="kv_peer_read",
             num_blocks=self.num_blocks,
+            write_copy_engine=self.write_copy_engine,
             layers_per_group="auto"
             if self._auto_groups
             else len(self._layer_chunks[0]),
