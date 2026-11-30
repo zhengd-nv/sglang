@@ -24,7 +24,10 @@ class _RunningBatch:
     """A full running batch that DP attention converts to extend in place."""
 
     def __init__(self, num_reqs):
-        self.reqs = [SimpleNamespace(finished=False) for _ in range(num_reqs)]
+        self.reqs = [
+            SimpleNamespace(finished=False, failed_external_load_iter=None)
+            for _ in range(num_reqs)
+        ]
         self.forward_mode = SimpleNamespace(is_extend=lambda: False)
         self.chunked_req = None
         self.is_prefill_only = False

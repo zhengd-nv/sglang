@@ -822,6 +822,7 @@ class Scheduler(
 
         self.maybe_init_decode_offload_manager()
 
+        self.init_external_load_failure_policy()
         self.init_batch_result_processor()
 
         self.init_internal_state()
@@ -3103,6 +3104,15 @@ class Scheduler(
                 request_retirer=self.request_retirer,
             )
 
+    def init_external_load_failure_policy(self) -> None:
+        """Recompute, not abort, a request whose external-linker load fails."""
+        self.recompute_failed_external_loads = (
+            self.enable_unified_cache_external_linker
+            and get_memory().unified_cache_external_linker_load_failure == "recompute"
+            and self.is_generation
+            and self.disaggregation_mode == DisaggregationMode.NULL
+        )
+
     def init_batch_result_processor(self) -> None:
         self.batch_result_processor = SchedulerBatchResultProcessor(
             is_generation=self.is_generation,
@@ -3128,6 +3138,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            requeue_for_recompute=self._requeue_for_recompute,
         )
 
     def init_internal_state(self) -> None:
@@ -4009,6 +4020,10 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def _requeue_for_recompute(self, req: Req) -> None:
+        """Requeue a request released after its external-linker load failed."""
+        self._add_request_to_queue(req, is_retracted=True)
+
     def _add_request_to_queue(
         self,
         req: Req,
@@ -4491,6 +4506,15 @@ class Scheduler(
 
             if self.dllm_config is not None and last_batch.reqs:
                 reqs_to_exclude.update(last_batch.reqs)
+
+            # Their failed step's result requeues them; they never run in this batch.
+            failed_loads = [
+                req
+                for req in last_batch.reqs
+                if req.failed_external_load_iter is not None
+                and req.failed_external_load_iter == last_batch.forward_iter
+            ]
+            reqs_to_exclude.update(failed_loads)
 
             # Filter batch
             last_bs = last_batch.batch_size()
@@ -5855,7 +5879,15 @@ class Scheduler(
                 )
 
         if self.enable_unified_cache_external_linker:
-            failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
+            # TODO(zhengd-nv): recompute a chunked request too; its in-flight
+            # middle chunks under overlap make the requeue unsafe today.
+            failed = self.tree_cache.finish_external_linker_loads(
+                batch.reqs,
+                recompute_iter=(
+                    batch.forward_iter if self.recompute_failed_external_loads else None
+                ),
+                abort_only=self.chunked_req,
+            )
             if self.chunked_req in failed:
                 # Result processing finishes the others; a chunked one is
                 # released like a client abort so its next chunk never runs.

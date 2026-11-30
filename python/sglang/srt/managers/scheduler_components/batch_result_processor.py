@@ -28,7 +28,7 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import (
@@ -189,6 +189,7 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    requeue_for_recompute: Optional[Callable[[Req], None]] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -399,6 +400,7 @@ class SchedulerBatchResultProcessor:
     ):
         skip_stream_req = None
         still_in_batch_rows = self._rows_still_in_batch(batch)
+        recompute_reqs: list[Req] = []
         self.token_to_kv_pool_allocator.free_group_begin()
         # Each generation row's KV work, queued in row order for _flush_prefill.
         kv_ops: List[Callable[[], None]] = []
@@ -503,7 +505,13 @@ class SchedulerBatchResultProcessor:
                     if (x := self.kv_weight_version_tracker) is not None:
                         x.fill_req_prefill_weight_versions(req)
 
-                    if discard_finish_reason is not None:
+                    if self._recomputes_failed_load(
+                        req=req,
+                        discard_finish_reason=discard_finish_reason,
+                        batch=batch,
+                    ):
+                        recompute_reqs.append(req)
+                    elif discard_finish_reason is not None:
                         req.request_finish(discard_finish_reason)
                         req.update_finish_state(0)
                     elif req.beam_group is not None:
@@ -534,7 +542,11 @@ class SchedulerBatchResultProcessor:
                         and not batch.spec_algorithm.is_none()
                     ):
                         req.kv.commit_decode(1)
-                    if req.finished():
+                    if req in recompute_reqs:
+                        # Released and requeued in row order after the loop;
+                        # logprob accounting below still reads it.
+                        kv_ops.append(partial(self._release_for_recompute, req))
+                    elif req.finished():
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
@@ -670,7 +682,11 @@ class SchedulerBatchResultProcessor:
                 auxiliary_output.consume(batch, commits)
             self._flush_prefill(
                 batch,
-                self._reqs_still_in_batch(batch, still_in_batch_rows),
+                [
+                    req
+                    for req in self._reqs_still_in_batch(batch, still_in_batch_rows)
+                    if req not in recompute_reqs
+                ],
                 kv_ops,
                 skip_stream_req,
             )
@@ -685,6 +701,33 @@ class SchedulerBatchResultProcessor:
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+
+    def _recomputes_failed_load(
+        self,
+        *,
+        req: Req,
+        discard_finish_reason: Optional[FINISH_ABORT],
+        batch: ScheduleBatch,
+    ) -> bool:
+        return (
+            discard_finish_reason is not None
+            and self.requeue_for_recompute is not None
+            and req.failed_external_load_iter is not None
+            and req.failed_external_load_iter == batch.forward_iter
+        )
+
+    def _release_for_recompute(self, req: Req) -> None:
+        """Drop the KV a failed external-linker load left and requeue the
+        request to recompute its prefix."""
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        req.reset_for_retract()
+        req.cancel_discard()
+        # The failed span was never reused; the retract stain keeps the retry from
+        # recounting, so report no cache hit rather than the failed attempt's.
+        req.cached_tokens = 0
+        req.cached_tokens_device = req.cached_tokens_host = 0
+        req.cached_tokens_storage = 0
+        self.requeue_for_recompute(req)
 
     def _convert_embeddings(
         self,
