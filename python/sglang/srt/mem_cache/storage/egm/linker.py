@@ -25,17 +25,23 @@ Placement and discovery:
 
 * With ``master`` (``master.py``): a lookup and the pre-write dedup are one
   master RPC each; the Engine connects to every store the master lists and
-  re-imports a store's slab when it restarts. Offloads go to ``write_store``
+  re-imports a store's slab when it restarts. Offloads go to the write stores
   without evicting; pages that do not fit go to the store the master places them
-  on, and only then to ``write_store`` with LRU eviction. If the master is
+  on, and only then to a write store with LRU eviction. If the master is
   unreachable, the Engine falls back to the mode below.
+* Write stores: ``write_store`` alone by default. ``write_stores`` (indices into
+  ``stores``, normally every store on this node) fills each of them and takes
+  turns evicting them, so no store only ever receives spill and stops rotating.
 * Without a master: offloads go to ``write_store`` (by default the first
   configured store, normally this GPU's NUMA); a lookup asks every connected
   store in parallel and loads each page from the first store that holds it.
 
 Data plane: ``kv_peer_read``. Each store slab is imported once, writable, through
-one ``KvPeerReader`` per Engine process. Loads pin every page (one lease per
-store), then submit one batch with read groups of ``layers_per_group`` layers
+one ``KvPeerReader`` per Engine process. A lookup on a reading rank already
+leases the pages it found (``pin_on_lookup``, like a Mooncake lookup): the lease
+is never released, it lapses after ``lease_ttl_ms``, and a request that waits
+longer is looked up, and leased, again when it is scheduled. Loads pin every page
+(one lease per store), then submit one batch with read groups of ``layers_per_group`` layers
 per store ("auto": every layer in one group for a small load, else 4); layer
 ``l`` completes as soon as its group lands, so the forward overlaps the
 remaining layers. Offloads run on their own thread: ``alloc``
@@ -285,6 +291,8 @@ class EGMDirectLinker(UnifiedCacheLinker):
             "store_path",
             "stores",
             "write_store",
+            "write_stores",
+            "pin_on_lookup",
             "secret_file",
             "lease_ttl_ms",
             "namespace",
@@ -401,8 +409,21 @@ class EGMDirectLinker(UnifiedCacheLinker):
         for client, address in zip(configured, addresses):
             self.stores.install(client)
             self._addresses[client.store_id] = address
-        write_client = configured[int(config.get("write_store", 0))]
+        write_index = int(config.get("write_store", 0))
+        write_client = configured[write_index]
         self.write_id, self.numa = write_client.store_id, write_client.numa
+        # write_store first: it is filled first and is this GPU's own NUMA.
+        self.write_ids = list(
+            dict.fromkeys(
+                [self.write_id]
+                + [
+                    configured[int(i)].store_id
+                    for i in config.get("write_stores", [write_index])
+                ]
+            )
+        )
+        self._evict_turn = 0
+        self.pin_on_lookup = bool(config.get("pin_on_lookup", True))
         self.host = socket.gethostname()
         self._routes = OrderedDict()  # key -> id of the store that held it at lookup
         self._fanout_pool = ThreadPoolExecutor(
@@ -470,15 +491,17 @@ class EGMDirectLinker(UnifiedCacheLinker):
                 for c, a in zip(configured, addresses)
             ],
             write_store=self.write_id,
+            write_stores=self.write_ids,
+            pin_on_lookup=self.pin_on_lookup,
             master=config.get("master"),
             cluster_uuid=self.domain,
             connect_import_ms=round(connect_import_ms, 3),
         )
         logger.info(
-            "EGM direct linker: stores=%s write_store=%s master=%s device=%d object=%d B "
+            "EGM direct linker: stores=%s write_stores=%s master=%s device=%d object=%d B "
             "pools=%s tp=%d/%d replicated=%s broadcast=%s",
             addresses,
-            self.write_id,
+            self.write_ids,
             config.get("master"),
             self.device,
             self.layout.object_bytes,
@@ -596,6 +619,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
         start = time.perf_counter()
         keys = self._keys(kv.keys)
         holders, source = self._locate(rid, keys)
+        found = len(holders)
+        if holders and self.pin_on_lookup and self._reads_loads():
+            holders = self._lease_prefix(rid, keys, holders)
         lookup_ms = (time.perf_counter() - start) * 1e3
         for key, holder in zip(keys, holders):
             self._remember(key, holder)
@@ -605,11 +631,42 @@ class EGMDirectLinker(UnifiedCacheLinker):
             rid=rid,
             pages=len(kv.keys),
             hit_pages=len(holders),
+            lost_pages=found - len(holders),
             stores_hit=sorted(set(holders)),
             source=source,
             lookup_ms=round(lookup_ms, 3),
         )
         return list(range(1, len(holders) + 1))
+
+    def _reads_loads(self):
+        """False on a rank that only receives loads through the broadcast."""
+        return self.broadcaster is None or self.broadcaster.is_src
+
+    def _lease_prefix(self, rid, keys, holders):
+        """Lease the found pages so they survive until the load pins them; returns the leased prefix."""
+        by_store = OrderedDict()
+        for i, store_id in enumerate(holders):
+            by_store.setdefault(store_id, []).append(i)
+        end = len(holders)
+        for store_id, pos in by_store.items():
+            client = self.stores.hold(store_id)
+            if client is None:
+                end = min(end, pos[0])
+                continue
+            try:
+                lease = client.acquire([keys[i] for i in pos], self.lease_ttl_ms)
+            except (ConnectionError, RuntimeError) as error:
+                self._audit(
+                    "lookup_lease_failed", rid=rid, store=store_id, error=str(error)
+                )
+                lease = None
+            finally:
+                self.stores.unhold(client)
+            if (
+                lease is None
+            ):  # A page was evicted since the locate: a miss from there on.
+                end = min(end, pos[0])
+        return holders[:end]
 
     def _locate(self, rid, keys):
         """Store id per page of the longest held prefix, and where the answer came from."""
@@ -631,7 +688,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
         return self._locate_fanout(rid, keys), "fanout"
 
     def _store_order(self):
-        return [self.write_id] + [s for s in self.stores.ids() if s != self.write_id]
+        return self.write_ids + [
+            s for s in self.stores.ids() if s not in self.write_ids
+        ]
 
     def _exists_on(self, rid, store_ids, keys):
         """One exists RPC per store, in parallel; None for a store that is down (a miss)."""
@@ -667,8 +726,8 @@ class EGMDirectLinker(UnifiedCacheLinker):
             holders.append(holder)
         return holders
 
-    def _held_elsewhere(self, keys):
-        """Pages some store other than ``write_store`` holds, so this Engine skips writing them."""
+    def _holders(self, keys):
+        """Id of a store holding each page (write stores preferred), or None."""
         if self.master is not None:
             try:
                 got = self.master.rpc(
@@ -678,16 +737,14 @@ class EGMDirectLinker(UnifiedCacheLinker):
                 self._audit("master_failed", call="dedup", error=str(error))
             else:
                 stores = got["stores"]
-                return np.array(
-                    [p >= 0 and stores[p] != self.write_id for p in got["pages"]],
-                    dtype=bool,
-                )
-        held = np.zeros(len(keys), dtype=bool)
-        others = [s for s in self.stores.ids() if s != self.write_id]
-        for flags in self._exists_on(None, others, keys) if others else ():
-            if flags is not None:
-                held |= np.asarray(flags, dtype=bool)
-        return held
+                return [stores[p] if p >= 0 else None for p in got["pages"]]
+        holders = [None] * len(keys)
+        order = self._store_order()
+        for store_id, flags in zip(order, self._exists_on(None, order, keys)):
+            for i, held in enumerate(flags or ()):
+                if held and holders[i] is None:
+                    holders[i] = store_id
+        return holders
 
     def _remember(self, key, holder):
         self._routes[key] = holder
@@ -1082,7 +1139,13 @@ class EGMDirectLinker(UnifiedCacheLinker):
         keys = self._keys(by_name[PoolName.KV].keys)
         rows = self._entry_rows(by_name)
         t1 = time.perf_counter()
-        pending = ~self._held_elsewhere(keys)
+        holders = self._holders(keys)
+        # A page a write store holds is only touched there (alloc reports it as
+        # existing), never copied to another write store; other stores' pages are skipped.
+        bound = [h if h in self.write_ids else None for h in holders]
+        pending = np.array(
+            [h is None or b is not None for h, b in zip(holders, bound)], dtype=bool
+        )
         dedup_remote = int((~pending).sum())
         t2 = time.perf_counter()
         steps = []
@@ -1090,12 +1153,20 @@ class EGMDirectLinker(UnifiedCacheLinker):
             if not pending.any():
                 break
             if store_id is None:
-                store_id = self._place(int(pending.sum()))
+                unbound = pending & np.array([b is None for b in bound], dtype=bool)
+                store_id = self._place(int(unbound.sum()))
                 if store_id is None:
                     continue
-            pending, step = self._write_step(
-                store_id=store_id, keys=keys, rows=rows, pending=pending, evict=evict
+            mask = pending & np.array(
+                [b is None or b == store_id for b in bound], dtype=bool
             )
+            if not mask.any():
+                continue
+            left, step = self._write_step(
+                store_id=store_id, keys=keys, rows=rows, pending=mask, evict=evict
+            )
+            pending = (pending & ~mask) | left
+            bound = [None if b == store_id else b for b in bound]
             steps.append(step)
         self._audit(
             "offload",
@@ -1114,19 +1185,27 @@ class EGMDirectLinker(UnifiedCacheLinker):
 
     def _write_plan(self):
         """(store id, evict) attempts in order; None means "ask the master where"."""
-        if self.master is None:
-            return [(self.write_id, True)]
-        if self.no_spill:
-            return [(self.write_id, False), (self.write_id, True)]
-        # Fill free space anywhere in the domain before evicting the local store.
-        return [(self.write_id, False), (None, False), (self.write_id, True)]
+        evict = [(store_id, True) for store_id in self._evict_order()]
+        if self.master is None and len(self.write_ids) == 1:
+            return evict
+        fill = [(store_id, False) for store_id in self.write_ids]
+        if self.master is None or self.no_spill:
+            return fill + evict
+        # Fill free space anywhere in the domain before evicting a write store.
+        return fill + [(None, False)] + evict
+
+    def _evict_order(self):
+        """Write stores starting from the next one in turn, so each of them keeps rotating."""
+        turn = self._evict_turn % len(self.write_ids)
+        self._evict_turn += 1
+        return self.write_ids[turn:] + self.write_ids[:turn]
 
     def _place(self, pages):
         try:
             store_id = self.master.rpc(
                 "place",
                 nbytes=pages * self.layout.object_bytes,
-                exclude=[self.write_id],
+                exclude=self.write_ids,
                 host=self.host,
                 numa=self.numa,
             )
