@@ -171,4 +171,4 @@ store 与 Engine 之间的操作（`acquire` / `release` / `alloc` / `commit` / 
 - master：`python/sglang/srt/mem_cache/storage/egm/master.py`
 - store 服务（注册、上报、槽位、Pin）：`python/sglang/srt/mem_cache/storage/egm/service.py`
 - Engine 侧（查找、放置、导入、读写）：`python/sglang/srt/mem_cache/storage/egm/linker.py`
-- 两节点示例（不起 master）：本目录的 `README.md`，`BACKEND=egm`
+- 两节点示例（不起 master）：本目录的 [`README-GB200.md`](README-GB200.md)，`BACKEND=egm`
