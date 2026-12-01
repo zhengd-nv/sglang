@@ -877,11 +877,13 @@ class TestWrites(PageObjectTestBase):
         self.reader = KvPeerReader(READER_DEV, copy_engine_writes=True, _ops=self.ops)
         self.fill_local()
         region = self.import_slab(writable=True)
-        self.reader.read([self.read_group(region, [1], [4])])
+        self.reader.read([self.read_group(region, [1], [4])])  # reads keep the kernel
+        launches = self.ops.launches
         batch = self.reader.write([self.write_group(region, [2, 5], [3, 0])])
         self.assertEqual(self.reader.wait(batch).state, ReadState.SUCCESS)
         self.assertEqual(bytes(self.ops.allocs[self.slab][0]), expected)
-        self.assertEqual((self.ops.launches, self.ops.copies), (1, 1))  # the read
+        # One driver call for the whole write group, no kernel.
+        self.assertEqual((self.ops.launches - launches, self.ops.copies), (0, 1))
 
     def test_a_failed_copy_engine_enqueue_drains_and_keeps_the_reader(self):
         self.reader = KvPeerReader(READER_DEV, copy_engine_writes=True, _ops=self.ops)
