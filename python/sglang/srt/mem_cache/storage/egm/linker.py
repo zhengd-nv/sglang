@@ -40,15 +40,16 @@ Data plane: ``kv_peer_read``. Each store slab is imported once, writable, throug
 one ``KvPeerReader`` per Engine process. A lookup on a reading rank already
 leases the pages it found (``pin_on_lookup``, like a Mooncake lookup): the lease
 is never released, it lapses after ``lease_ttl_ms``, and a request that waits
-longer is looked up, and leased, again when it is scheduled. Loads pin every page
-(one lease per store) and build the read plan as soon as the page indices exist
-(``overlap_load_prep``), wait for the forward, then submit one batch with read groups
-of ``layers_per_group`` layers per store ("auto": every layer in one group for a small
-load, else 4); layer ``l`` completes as soon as its group lands, so the forward overlaps
-the remaining layers. A load still running with a quarter of its pins left renews them
-(``lease_renewals`` times at most). The first load or offload freezes GC
-(``freeze_gc``). Offloads run on their own thread: ``alloc`` (skips keys already
-stored), one write batch of whole page objects, ``commit``.
+longer is looked up, and leased, again when it is scheduled. Loads wait for the
+forward, pin every page (one lease per store), build the read plan, then submit one
+batch with read groups of ``layers_per_group`` layers per store ("auto": every layer in
+one group for a small load, else 4); layer ``l`` completes as soon as its group lands,
+so the forward overlaps the remaining layers. Three switches are off by default:
+``overlap_load_prep`` builds the read plan once the page indices exist and waits for
+the forward only before submitting; ``lease_renewals`` lets a load still running with a
+quarter of its pins left renew them; ``freeze_gc`` freezes GC at the first load or
+offload. Offloads run on their own thread: ``alloc`` (skips keys already stored), one
+write batch of whole page objects, ``commit``.
 """
 
 import hashlib
@@ -393,12 +394,12 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.lease_ttl_ms = config.get("lease_ttl_ms")
         # Like the Mooncake linker: build each load (rows, pins, read plan) once the page
         # indices exist, wait for the forward only before submitting the copy.
-        self.overlap_load_prep = bool(config.get("overlap_load_prep", True))
+        self.overlap_load_prep = bool(config.get("overlap_load_prep", False))
         # Keep the model's long-lived objects out of cyclic GC scans once traffic starts.
-        self.freeze_gc = bool(config.get("freeze_gc", True))
+        self.freeze_gc = bool(config.get("freeze_gc", False))
         self.gc_frozen = False
         # A load that outlives its pins renews them between layers, at most this many times.
-        self.lease_renewals = int(config.get("lease_renewals", 4))
+        self.lease_renewals = int(config.get("lease_renewals", 0))
         self.secret = (
             Path(config["secret_file"]).read_text().strip()
             if config.get("secret_file")
