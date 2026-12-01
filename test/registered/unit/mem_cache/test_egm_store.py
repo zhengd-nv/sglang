@@ -1,10 +1,13 @@
 """EGM store LRU order and the linker's write-store plan, on fake stores (no GPU)."""
 
+import time
 import unittest
 from types import SimpleNamespace
 
 import numpy as np
 
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.storage.egm import linker as egm_linker
 from sglang.srt.mem_cache.storage.egm.linker import EGMDirectLinker
 from sglang.srt.mem_cache.storage.egm.service import ALIGN, EXISTS, FULL, SlotStore
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -86,6 +89,19 @@ class TestSlotStoreOrder(unittest.TestCase):
         clock.now = 2.0
         store.reap()
         self.assertEqual(_evicted_by_next_write(store, "k1"), {"k0"})
+
+    def test_renew_keeps_a_lease_past_its_first_deadline(self):
+        clock = _Clock()
+        store = _store(1, clock=clock)
+        _write(store, ["k0"])
+        token, _, _ = store.acquire(["k0"], ttl_ms=1000)
+        clock.now = 0.8
+        self.assertEqual(store.renew(token, ttl_ms=1000), 1000)
+        clock.now = 1.5  # past the first deadline, inside the renewed one
+        store.reap()
+        self.assertEqual(_write(store, ["k1"]), [FULL])
+        store.release(token)
+        self.assertIsNone(store.renew(token))
 
 
 class _FakeClient:
@@ -172,6 +188,127 @@ class TestLookupLease(unittest.TestCase):
         self.assertEqual(linker._lease_prefix("r", keys, holders), ["a", "a"])
         self.assertEqual(a.acquired, [["p0", "p1", "p3"]])
         self.assertEqual(b.acquired, [["p2"]])
+
+
+class _Ready:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def synchronize_indices(self):
+        self.calls.append("indices")
+
+    def synchronize(self):
+        self.calls.append("forward")
+
+
+class _RenewClient:
+    store_id = "a"
+
+    def __init__(self, calls, lapsed=False):
+        self.calls, self.lapsed = calls, lapsed
+
+    def renew(self, token, ttl_ms=None):
+        self.calls.append("renew")
+        return None if self.lapsed else time.monotonic() + 10.0
+
+
+def _load_linker(
+    calls, *, overlap, num_layers=2, lease_s=10.0, layer_s=0.0, client=None
+):
+    linker = _linker(["a"])
+    linker.overlap_load_prep = overlap
+    linker.lease_renewals = 4
+    linker.lease_ttl_ms = None
+    linker.num_layers = num_layers
+    linker._routes = {}
+    linker._keys = lambda keys: list(keys)
+    linker._entry_rows = lambda t: np.zeros((1, len(t[PoolName.KV].keys)), np.uint64)
+    linker._take_fault = lambda name: None
+    linker.layout = SimpleNamespace(local_pages=lambda rows: rows)
+    client = client or _RenewClient(calls)
+
+    def acquire_all(keys):
+        calls.append("pin")
+        return [
+            (
+                client,
+                np.arange(len(keys)),
+                "t",
+                [0] * len(keys),
+                time.monotonic() + lease_s,
+            )
+        ]
+
+    def read_plan(groups, local):
+        calls.append("plan")
+        return ["g"], list(range(num_layers))
+
+    def wait_group(batch, index):
+        time.sleep(layer_s)
+        return SimpleNamespace(groups_done=index + 1, state=None, error=None)
+
+    linker._acquire_all = acquire_all
+    linker._read_plan = read_plan
+    linker.reader = SimpleNamespace(
+        read=lambda groups: calls.append("copy") or "batch", wait_group=wait_group
+    )
+    linker.layer_done_counter = SimpleNamespace(complete=lambda index, layer: None)
+    linker._finish_batch = lambda batch: None
+    linker._release_quietly = lambda client, token: calls.append("release")
+    linker.stores = SimpleNamespace(unhold=lambda client: None)
+    pending = {"r": {PoolName.KV: SimpleNamespace(keys=["p0", "p1"])}}
+    return linker, pending
+
+
+class TestLoadBatch(unittest.TestCase):
+    def test_overlap_builds_the_load_before_waiting_for_the_forward(self):
+        for overlap, order in (
+            (True, ["indices", "pin", "plan", "forward", "copy", "release"]),
+            (False, ["forward", "pin", "plan", "copy", "release"]),
+        ):
+            calls = []
+            linker, pending = _load_linker(calls, overlap=overlap)
+            linker._load_batch(0, pending, _Ready(calls), time.perf_counter())
+            self.assertEqual(calls, order, overlap)
+            load = next(f for op, f in linker.audits if op == "load")
+            self.assertEqual(load["renewals"], 0)
+
+    def test_a_long_load_renews_its_pins_between_layers(self):
+        calls = []
+        linker, pending = _load_linker(
+            calls, overlap=True, num_layers=3, lease_s=0.4, layer_s=0.12
+        )
+        linker._load_batch(0, pending, _Ready(calls), time.perf_counter())
+        self.assertIn("renew", calls)
+        load = next(f for op, f in linker.audits if op == "load")
+        self.assertGreaterEqual(load["renewals"], 1)
+
+    def test_a_lapsed_renewal_fails_the_load_and_still_releases(self):
+        calls = []
+        client = _RenewClient(calls, lapsed=True)
+        linker, pending = _load_linker(
+            calls, overlap=True, num_layers=3, lease_s=0.4, layer_s=0.12, client=client
+        )
+        with self.assertRaisesRegex(RuntimeError, "lapsed before it was renewed"):
+            linker._load_batch(0, pending, _Ready(calls), time.perf_counter())
+        self.assertEqual(calls[-1], "release")
+
+
+class TestFreezeGc(unittest.TestCase):
+    def test_freezes_once_and_only_when_enabled(self):
+        frozen = []
+        original = egm_linker.freeze_gc
+        egm_linker.freeze_gc = frozen.append
+        try:
+            for enabled, expected in ((True, 1), (False, 0)):
+                frozen.clear()
+                linker = _linker(["a"])
+                linker.freeze_gc, linker.gc_frozen = enabled, False
+                linker.freeze_gc_once()
+                linker.freeze_gc_once()
+                self.assertEqual(len(frozen), expected, enabled)
+        finally:
+            egm_linker.freeze_gc = original
 
 
 if __name__ == "__main__":

@@ -41,11 +41,14 @@ one ``KvPeerReader`` per Engine process. A lookup on a reading rank already
 leases the pages it found (``pin_on_lookup``, like a Mooncake lookup): the lease
 is never released, it lapses after ``lease_ttl_ms``, and a request that waits
 longer is looked up, and leased, again when it is scheduled. Loads pin every page
-(one lease per store), then submit one batch with read groups of ``layers_per_group`` layers
-per store ("auto": every layer in one group for a small load, else 4); layer
-``l`` completes as soon as its group lands, so the forward overlaps the
-remaining layers. Offloads run on their own thread: ``alloc``
-(skips keys already stored), one write batch of whole page objects, ``commit``.
+(one lease per store) and build the read plan as soon as the page indices exist
+(``overlap_load_prep``), wait for the forward, then submit one batch with read groups
+of ``layers_per_group`` layers per store ("auto": every layer in one group for a small
+load, else 4); layer ``l`` completes as soon as its group lands, so the forward overlaps
+the remaining layers. A load still running with a quarter of its pins left renews them
+(``lease_renewals`` times at most). The first load or offload freezes GC
+(``freeze_gc``). Offloads run on their own thread: ``alloc`` (skips keys already
+stored), one write batch of whole page objects, ``commit``.
 """
 
 import hashlib
@@ -82,6 +85,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     UnifiedCacheLinker,
 )
+from sglang.srt.utils import freeze_gc
 
 from .service import EXISTS, FULL, StoreClient, cluster_uuid
 
@@ -310,6 +314,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
             "write_copy_engine",
             "debug_sync",
             "offload_rank",
+            "overlap_load_prep",
+            "freeze_gc",
+            "lease_renewals",
         }
         if set(config) - allowed:
             raise ValueError(
@@ -384,6 +391,14 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.no_spill = bool(config.get("no_spill", False))
         self.debug_sync = bool(config.get("debug_sync", False))
         self.lease_ttl_ms = config.get("lease_ttl_ms")
+        # Like the Mooncake linker: build each load (rows, pins, read plan) once the page
+        # indices exist, wait for the forward only before submitting the copy.
+        self.overlap_load_prep = bool(config.get("overlap_load_prep", True))
+        # Keep the model's long-lived objects out of cyclic GC scans once traffic starts.
+        self.freeze_gc = bool(config.get("freeze_gc", True))
+        self.gc_frozen = False
+        # A load that outlives its pins renews them between layers, at most this many times.
+        self.lease_renewals = int(config.get("lease_renewals", 4))
         self.secret = (
             Path(config["secret_file"]).read_text().strip()
             if config.get("secret_file")
@@ -799,7 +814,13 @@ class EGMDirectLinker(UnifiedCacheLinker):
     def cancel_queued_load(self, rid):
         return self.pending_loads.pop(rid, None) is not None
 
+    def freeze_gc_once(self):
+        if self.freeze_gc and not self.gc_frozen:
+            freeze_gc("EGM direct linker")
+            self.gc_frozen = True
+
     def start_layer_wise_loading(self):
+        self.freeze_gc_once()
         broadcaster = self._agreed_broadcaster()
         if not self.pending_loads:
             return -1
@@ -901,7 +922,11 @@ class EGMDirectLinker(UnifiedCacheLinker):
 
     def _load_batch(self, index, pending, ready, queued):
         t0 = time.perf_counter()
-        ready.synchronize()
+        if self.overlap_load_prep:
+            ready.synchronize_indices()
+        else:
+            ready.synchronize()
+        t_indices = time.perf_counter()
         transfers = list(pending.values())
         keys = [k for t in transfers for k in self._keys(t[PoolName.KV].keys)]
         rows = np.concatenate([self._entry_rows(t) for t in transfers], axis=1)
@@ -910,9 +935,11 @@ class EGMDirectLinker(UnifiedCacheLinker):
         if mode == "evict":
             self.stores.get(self._routes.get(keys[0], self.write_id)).drop(keys)
         t1 = time.perf_counter()
+        pinned_at = time.monotonic()
         # [(client, page positions, token, offsets, deadline)], each client held until released.
         groups = self._acquire_all(keys)
         t2 = time.perf_counter()
+        renewals = 0
         batch = None
         try:
             read_groups, layer_end = self._read_plan(
@@ -920,6 +947,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
             )
             t3 = time.perf_counter()
             fail_layer = int(fault["layer"]) if mode == "copy" else None
+            if self.overlap_load_prep:
+                ready.synchronize()  # The copy writes slots the forward may still use.
+            t_forward = time.perf_counter()
             batch = self.reader.read(read_groups)
             t4 = time.perf_counter()
             if mode == "stall":
@@ -927,6 +957,8 @@ class EGMDirectLinker(UnifiedCacheLinker):
                     float(fault.get("ms", 0)) / 1e3
                 )  # A stuck reader: its lease must expire.
             deadline = min(g[4] for g in groups)
+            # Renew once a quarter of the lease is left, so a renewal lands before it lapses.
+            margin = (deadline - pinned_at) / 4
             first = None
             for layer in range(self.num_layers):
                 status = self.reader.wait_group(batch, layer_end[layer])
@@ -937,9 +969,14 @@ class EGMDirectLinker(UnifiedCacheLinker):
                     )
                 if fail_layer is not None and layer >= fail_layer:
                     raise RuntimeError(f"injected EGM load failure at layer {layer}")
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if now > deadline:
                     # The store may already have unpinned and reused these slots.
                     raise RuntimeError(f"EGM lease expired before layer {layer} landed")
+                if now > deadline - margin and renewals < self.lease_renewals:
+                    groups = self._renew_groups(groups)
+                    deadline = min(g[4] for g in groups)
+                    renewals += 1
                 self.layer_done_counter.complete(index, layer)
                 first = first or time.perf_counter()
             t5 = time.perf_counter()
@@ -961,11 +998,16 @@ class EGMDirectLinker(UnifiedCacheLinker):
             pages=len(keys),
             stores=[dict(store=g[0].store_id, pages=len(g[1])) for g in groups],
             queue_ms=_ms(queued, t0),
-            ready_ms=_ms(t0, t1),
+            # ready_ms: waiting for the page indices and the forward (both before t1, or
+            # indices first and the forward after the read plan with overlap_load_prep).
+            ready_ms=_ms(t0, t_indices) + _ms(t3, t_forward),
+            indices_ms=_ms(t0, t_indices),
+            forward_ms=_ms(t3, t_forward),
             lease_ms=_ms(t1, t2),
             read_ms=_ms(t2, t5),
             build_ms=_ms(t2, t3),
-            submit_ms=_ms(t3, t4),
+            submit_ms=_ms(t_forward, t4),
+            renewals=renewals,
             first_layer_ms=_ms(t4, first),
             copy_ms=_ms(t4, t5),
             finalize_ms=_ms(t5, t6),
@@ -1098,6 +1140,18 @@ class EGMDirectLinker(UnifiedCacheLinker):
             raise
         return groups
 
+    def _renew_groups(self, groups):
+        """Extend every pin of a load in flight; the slots, tokens and offsets stay the same."""
+        renewed = []
+        for client, pos, token, offsets, _ in groups:
+            deadline = client.renew(token, self.lease_ttl_ms)
+            if deadline is None:
+                raise RuntimeError(
+                    f"EGM lease on {client.store_id} lapsed before it was renewed"
+                )
+            renewed.append((client, pos, token, offsets, deadline))
+        return renewed
+
     def _release_quietly(self, client, token):
         try:
             client.release(token)
@@ -1119,6 +1173,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             # Rank 0 writes the replicated pages; every rank reports so the per-rank counts match.
             self.offload_results.put(True)
             return True
+        self.freeze_gc_once()
         self.offload_queue.put(
             (by_name, self.record_transfer_ready(), time.perf_counter())
         )

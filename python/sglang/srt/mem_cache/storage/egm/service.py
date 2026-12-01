@@ -226,13 +226,14 @@ class SlotStore:
             return token, [self.objects[key][0] for key in keys], int(ttl * 1e3)
 
     def renew(self, token, ttl_ms=None):
+        """The lease's new length in ms, or None when it has already lapsed or been released."""
         ttl = self.lease_ttl if ttl_ms is None else ttl_ms / 1e3
         with self.lock:
             if token not in self.leases:
-                return False
+                return None
             keys, _ = self.leases[token]
             self.leases[token] = (keys, self.clock() + ttl)
-            return True
+            return int(ttl * 1e3)
 
     def _unpin(self, keys):
         for key in keys:
@@ -623,6 +624,14 @@ class StoreClient:
             if got is None
             else (got["token"], got["offsets"], sent + got["ttl_ms"] / 1e3)
         )
+
+    def renew(self, token, ttl_ms=None):
+        """The lease's new deadline on this host's monotonic clock, or None when it already lapsed."""
+        sent = time.monotonic()
+        got = self.rpc(
+            "renew", token=token, **({} if ttl_ms is None else {"ttl_ms": ttl_ms})
+        )
+        return None if got is None else sent + got / 1e3
 
     def release(self, token):
         self.rpc("release", token=token)
