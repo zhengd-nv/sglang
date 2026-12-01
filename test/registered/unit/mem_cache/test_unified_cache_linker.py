@@ -1692,6 +1692,39 @@ def test_offload_carries_the_inserting_session():
     assert linker.offload_sessions == ["session-a", None]
 
 
+def test_offload_chain_touches_the_deepest_nodes_whole_prefix_last():
+    class _TouchingLinker(_FakeLinker):
+        wants_prefix_touch = True
+
+        def __init__(self):
+            super().__init__()
+            self.touched = []
+
+        def touch_prefix(self, keys):
+            self.touched.append((len(self.queued_offloads), list(keys)))
+
+    linker = _TouchingLinker()
+    nodes = {
+        node_id: SimpleNamespace(
+            id=node_id, external_cache_stored=False, write_through_pending_id=None
+        )
+        for node_id in (7, 8)
+    }
+    tree_core = _FakeExternalTreeCore(nodes)
+    # Node 8 is node 7's child; the tree reports ancestors and own pages separately.
+    tree_core.get_prefix_hash_values = {7: ["h0"], 8: ["h0", "h1"]}.__getitem__
+    tree_core.get_hash_values = {7: ["h1"], 8: ["h2", "h3"]}.__getitem__
+    cache = _cache_for_wrapper(
+        tree_core=tree_core,
+        inc_lock_ref=lambda node_id: SimpleNamespace(to_dec_params=lambda: None),
+    )
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+
+    wrapper.offload_nodes([7, 8])
+
+    assert linker.touched == [(2, ["h0", "h1", "h2", "h3"])]
+
+
 def test_offload_skips_node_already_stored_by_tree_core():
     linker = _FakeLinker()
     node = SimpleNamespace(

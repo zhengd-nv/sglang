@@ -49,7 +49,10 @@ so the forward overlaps the remaining layers. Three switches are off by default:
 the forward only before submitting; ``lease_renewals`` lets a load still running with a
 quarter of its pins left renew them; ``freeze_gc`` freezes GC at the first load or
 offload. Offloads run on their own thread: ``alloc`` (skips keys already stored), one
-write batch of whole page objects, ``commit``.
+write batch of whole page objects, ``commit``. With ``touch_prefix`` (off by default)
+each offloaded chain is followed, on the same thread, by one ``touch`` per store holding
+pages of its whole prefix, so a reused prefix's head stays newer than the tails written
+after it; pages served from the GPU cache otherwise never refresh their store copy.
 """
 
 import hashlib
@@ -63,6 +66,7 @@ from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Empty, Queue
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -115,6 +119,12 @@ _MASTER_ERRORS = (ConnectionError, RuntimeError, PermissionError)
 
 def _ms(start, end):
     return round((end - start) * 1e3, 3)
+
+
+class _PrefixTouch(NamedTuple):
+    """An offload-queue task that touches a stored prefix; it reports no offload result."""
+
+    keys: list
 
 
 class _Layout:
@@ -318,6 +328,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             "overlap_load_prep",
             "freeze_gc",
             "lease_renewals",
+            "touch_prefix",
         }
         if set(config) - allowed:
             raise ValueError(
@@ -387,6 +398,14 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.fault_dir = config.get("fault_dir")
         # A consumer-only Engine: restores from the store but never offloads to it.
         self.read_only = bool(config.get("read_only", False))
+        # Only the rank that writes touches; the others would repeat its RPCs.
+        self.wants_prefix_touch = (
+            bool(config.get("touch_prefix", False))
+            and self.offload_owner
+            and not self.read_only
+        )
+        # key -> store an offload wrote it to or found it in; read by touch_prefix only.
+        self._offloaded = OrderedDict()
         # Debug switches: evict the local store instead of spilling through the master,
         # and have the reader check every batch (slow, see KvPeerReader.debug_check).
         self.no_spill = bool(config.get("no_spill", False))
@@ -516,6 +535,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             write_store=self.write_id,
             write_stores=self.write_ids,
             pin_on_lookup=self.pin_on_lookup,
+            touch_prefix=self.wants_prefix_touch,
             master=config.get("master"),
             cluster_uuid=self.domain,
             connect_import_ms=round(connect_import_ms, 3),
@@ -1180,12 +1200,22 @@ class EGMDirectLinker(UnifiedCacheLinker):
         )
         return True
 
+    def touch_prefix(self, keys):
+        # Queued behind the chain's offloads, so the touch lands after their commits.
+        self.offload_queue.put(_PrefixTouch(self._keys(keys)))
+
     def _offload_loop(self):
         while True:
             task = self.offload_queue.get()
             try:
                 if task is None:
                     return
+                if isinstance(task, _PrefixTouch):
+                    try:
+                        self._touch_stored(task.keys)
+                    except Exception:
+                        logger.exception("EGM prefix touch failed")
+                    continue
                 try:
                     success = self._offload_one(*task)
                     self.stats["offload"] += success
@@ -1210,6 +1240,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
             [h is None or b is not None for h, b in zip(holders, bound)], dtype=bool
         )
         dedup_remote = int((~pending).sum())
+        if self.wants_prefix_touch:
+            for i in np.flatnonzero(~pending):
+                self._note_offloaded(keys[i], holders[i])
         t2 = time.perf_counter()
         steps = []
         for store_id, evict in self._write_plan():
@@ -1325,6 +1358,9 @@ class EGMDirectLinker(UnifiedCacheLinker):
         full = offsets == FULL
         remaining = pending.copy()
         remaining[idx[~full]] = False
+        if self.wants_prefix_touch:
+            for i in idx[~full]:
+                self._note_offloaded(keys[i], client.store_id)
         return remaining, dict(
             store=client.store_id,
             evict=evict,
@@ -1362,6 +1398,39 @@ class EGMDirectLinker(UnifiedCacheLinker):
                     )
                 )
         return groups
+
+    def _note_offloaded(self, key, store_id):
+        self._offloaded[key] = store_id
+        self._offloaded.move_to_end(key)
+        while len(self._offloaded) > _ROUTE_CACHE_KEYS:
+            self._offloaded.popitem(last=False)
+
+    def _touch_stored(self, keys):
+        """One touch per store known to hold pages of the prefix; unknown pages are skipped."""
+        by_store = OrderedDict()
+        for key in keys:
+            store_id = self._offloaded.get(key) or self._routes.get(key)
+            if store_id is not None:
+                by_store.setdefault(store_id, []).append(key)
+        touched = 0
+        for store_id, store_keys in by_store.items():
+            client = self.stores.hold(store_id)
+            if client is None:
+                continue
+            try:
+                touched += client.touch(store_keys)
+            except (ConnectionError, RuntimeError) as error:
+                self._audit("touch_failed", store=store_id, error=str(error))
+            finally:
+                self.stores.unhold(client)
+        self.stats["touch"] += 1
+        self._audit(
+            "touch",
+            pages=len(keys),
+            located=sum(len(k) for k in by_store.values()),
+            touched=touched,
+            stores=len(by_store),
+        )
 
     def num_completed_offloads(self):
         return self.offload_results.qsize()

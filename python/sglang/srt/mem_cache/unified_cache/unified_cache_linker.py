@@ -204,6 +204,8 @@ class UnifiedCacheLinker(ABC):
     prefetch_policy = "timeout"
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
+    # True: every offload chain is followed by touch_prefix with its whole prefix.
+    wants_prefix_touch = False
 
     def record_transfer_ready(self) -> TransferReady:
         """Record what a transfer waits on before it touches device pages.
@@ -276,6 +278,14 @@ class UnifiedCacheLinker(ABC):
 
         ``session_id`` names the session whose insert produced the transfers,
         when known; backends may attribute the stored objects to it.
+        """
+
+    def touch_prefix(self, keys: list[str]) -> None:
+        """Mark the stored pages of a prefix as just used, after its offload.
+
+        ``keys`` are the KV page hashes from the root to the deepest offloaded
+        node, head first. Called only when ``wants_prefix_touch`` is set, so a
+        backend can keep the head of a reused prefix from aging out first.
         """
 
     @abstractmethod
@@ -842,6 +852,13 @@ class UnifiedCacheLinkerWrapper:
                 if transfers is None:
                     continue
             self._offload_node(node_id, transfers)
+        if self.cache_linker.wants_prefix_touch and node_ids:
+            # Write-through chains list ancestors first, so the last node is the deepest.
+            tree = self.cache.tree_core
+            self.cache_linker.touch_prefix(
+                tree.get_prefix_hash_values(node_ids[-1])
+                + tree.get_hash_values(node_ids[-1])
+            )
 
     @contextmanager
     def skip_offload_prefix(self, length: int):

@@ -19,7 +19,8 @@ the same NVLink domain.
   when the slab has no free slot. Pins and in-flight writes are never evicted.
   With ``--lru-order batch`` (default) every call touches its keys tail first, so a
   prefix's head ends newest and eviction takes the tails of shared prefixes first;
-  ``prefix`` touches them in key order, which ages the head first.
+  ``prefix`` touches them in key order, which ages the head first. ``touch`` only
+  refreshes held keys in the same order, without pinning them.
 * Directory (optional): with ``--master`` the service registers with the domain
   master (``master.py``) and reports the keys it commits and evicts, so Engines
   find pages with one master lookup instead of asking every store.
@@ -209,6 +210,15 @@ class SlotStore:
             self.stats["exists"] += len(keys)
             return [key in self.objects for key in keys]
 
+    def touch(self, keys):
+        """Refresh the held keys' LRU positions without pinning them; returns how many were held."""
+        with self.lock:
+            held = [key for key in keys if key in self.objects]
+            for key in self._touch_order(held):
+                self.objects.move_to_end(key)
+            self.stats["touched"] += len(held)
+            return len(held)
+
     def acquire(self, keys, ttl_ms=None):
         ttl = self.lease_ttl if ttl_ms is None else ttl_ms / 1e3
         with self.lock:
@@ -367,6 +377,8 @@ class _Handler(socketserver.StreamRequestHandler):
                         value = True
                     elif op == "exists":
                         value = store.exists(req["keys"])
+                    elif op == "touch":
+                        value = store.touch(req["keys"])
                     elif op == "acquire":
                         got = store.acquire(req["keys"], req.get("ttl_ms"))
                         value = (
@@ -608,6 +620,10 @@ class StoreClient:
 
     def exists_many(self, keys):
         return self.rpc("exists", keys=list(keys))
+
+    def touch(self, keys):
+        """Refresh where the store's LRU holds these keys; returns how many it held."""
+        return self.rpc("touch", keys=list(keys))
 
     def acquire(self, keys, ttl_ms=None):
         """(token, offsets, deadline) with every key pinned, or None when any key is missing.

@@ -2,6 +2,8 @@
 
 import time
 import unittest
+from collections import Counter, OrderedDict
+from queue import Queue
 from types import SimpleNamespace
 
 import numpy as np
@@ -69,6 +71,17 @@ class TestSlotStoreOrder(unittest.TestCase):
             token, _, _ = store.acquire(["k0", "k1", "k2"])
             store.release(token)
             self.assertEqual(_evicted_by_next_write(store), {victim}, order)
+
+    def test_touch_moves_a_prefix_after_later_writes_and_leaves_it_evictable(self):
+        # Untouched, the prefix's tail k2 is the oldest page. A touch must make the
+        # later page x the oldest, keep the head newest, skip a key evicted since,
+        # and pin nothing, so the tail is still the next victim after x.
+        store = _store(4)
+        _write(store, ["k0", "k1", "k2"])
+        _write(store, ["x"])
+        self.assertEqual(store.touch(["k0", "k1", "k2", "gone"]), 3)
+        self.assertEqual(_evicted_by_next_write(store, "n0"), {"x"})
+        self.assertEqual(_evicted_by_next_write(store, "n1"), {"k2"})
 
     def test_alloc_never_evicts_its_own_held_prefix(self):
         for order in ("batch", "prefix"):
@@ -309,6 +322,44 @@ class TestFreezeGc(unittest.TestCase):
                 self.assertEqual(len(frozen), expected, enabled)
         finally:
             egm_linker.freeze_gc = original
+
+
+class _TouchClient:
+    def __init__(self, store_id):
+        self.store_id, self.touched = store_id, []
+
+    def touch(self, keys):
+        self.touched.append(list(keys))
+        return len(keys)
+
+
+class TestPrefixTouch(unittest.TestCase):
+    def test_a_touch_runs_after_the_queued_offload_and_reports_no_result(self):
+        # The cache matches offload results to its pending offloads one by one, so a
+        # touch on the same queue must not add a result; it must land after the commit.
+        calls = []
+        linker = _linker(["a"])
+        linker.prefix = "ns:"
+        linker.stats = Counter()
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker._offload_one = lambda *task: calls.append("offload") or True
+        linker._touch_stored = lambda keys: calls.append(("touch", keys))
+        linker.offload_queue.put(("by_name", "ready", 0.0))
+        linker.touch_prefix(["h0", "h1"])
+        linker.offload_queue.put(None)
+        linker._offload_loop()
+        self.assertEqual(calls, ["offload", ("touch", ["ns:h0", "ns:h1"])])
+        self.assertEqual(linker.offload_results.qsize(), 1)
+
+    def test_one_touch_per_store_keeps_the_prefix_head_first(self):
+        a, b = _TouchClient("a"), _TouchClient("b")
+        linker = _linker(["a"], clients=[a, b])
+        linker.stats = Counter()
+        linker._routes = OrderedDict(k1="b")
+        linker._offloaded = OrderedDict(k0="a", k2="a")
+        linker._touch_stored(["k0", "k1", "k2", "unknown"])
+        self.assertEqual(a.touched, [["k0", "k2"]])
+        self.assertEqual(b.touched, [["k1"]])
 
 
 if __name__ == "__main__":
