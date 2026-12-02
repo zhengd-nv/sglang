@@ -1,83 +1,90 @@
 # NVL72 L2 sharing：GB300 上的实测（`egm` 与 Mooncake RDMA）
 
 一个 NVL72 域里的多个 SGLang Engine 共用一份 KV cache 二级缓存（L2）：前缀 KV 写一次，域内任何 Engine 都能读回 HBM，不必重算。
-本分支的 `egm` 后端把 L2 放在各节点的 Grace 内存（EGM）里、经 NVLink 读写；本文把它与经 RDMA 访问的 Mooncake Store 对比。
+下文 **E** = 本分支的 `egm` 后端，把 L2 放在各节点的 Grace 内存（EGM）里，由 GPU 经 NVLink / C2C 读写（每节点每个 NUMA 一个 store 进程持有这块内存，一个 master 记录哪页在哪个 store）；
+**R** = Mooncake Store，由网卡经 RDMA 读写（每个 TP rank 向 Mooncake 挂一块主机内存 segment，Mooncake master 负责放置与淘汰）。
+两者在 sglang 侧走同一条路（direct external linker、写透），比较时 L2 总容量相同。
 
-状态截至 2026-11-27。本文只写 GB300 NVL72 上实测过的结论与源码核对的结果，没测的部分在各节与「没测 / 已知限制」里写明。
-本目录脚本的用法（两节点演示）与 GB200 上的实测（含与 HiCache 的对比）见 [`README-GB200.md`](README-GB200.md)；EGM master 的设计与协议见 [`egm-l2-master-reference.md`](egm-l2-master-reference.md)。
+数据截至 2026-12-01，全部是 GB300 NVL72 上的实测（GLM-5.2-NVFP4，每节点一个 TP4 Engine，回放真实的 Claude Code 会话）或源码核对；
+没测的范围列在「适用范围与已知限制」。
+数据来自两个版本（详见「部署与测试方法」的「软件」）：**v1** = 本分支 `0ae90de3a0` + 镜像 `797af717`；**v2** = 本分支 rebase 到 SGLang 1.0 之后的版本 + 镜像 `f28309ee`，
+另加按批淘汰（同一次写入的页从前缀尾部先淘汰；页是 KV 的分配单位，64 个 token）、查找时加租约（查到的页约 10 s 内不被淘汰），以及可选的本节点两个 store 轮流写入与淘汰、写回后刷新整条前缀（第 4 节）；O5 的三项 load 改动（E 读 L2 的流程对齐 R，见「E 的潜在优化点」）默认关，只在第 3 节第二个 C=32 作业与 O5 一节的 C=64 对照里打开过。「结论速览」以 v2 为准；「实测细节」各节没标版本的数据是 v1，v2 的数据单列。不同版本、不同节点上的数值不直接比，只比同一作业里的 E 与 R。
+本目录脚本的用法（两节点演示）与 GB200 上的实测（含与 HiCache 的对比）见 [`README-GB200.md`](README-GB200.md)。这些脚本在 GB300 的 v2 上两个后端都按该文的用法跑通过（两节点、Qwen2-1.5B、16384 token 的前缀：读方整段从 L2 命中，读回 `egm` 59.7 ms、`mooncake` 61.2 ms，写方从零计算 102.6 / 103.1 ms）。EGM master 的设计与协议见 [`egm-l2-master-reference.md`](egm-l2-master-reference.md)。
 
-下文 **E** = 本分支的 `egm` 后端，**R** = Mooncake Store 经 RDMA。
+## 结论速览：E 比 R 好在哪、好多少
 
-## 结论
+**一句话**（v2）：同一 NVL72 域、同样的 L2 容量下，E 相对 R 的优势集中在「从 L2 读回 KV」这一步：单请求恢复开销低 19–53%；
+C=64（L2 读回约占 prompt 的 65%）时迁移轮 prefill 低 13%、ITL 低 4%（三臂对三臂范围不重叠）。落到整体吞吐上，C=32、C=64 与 L2 写满时都与 R 持平（差 ≤ 1%）；
+C=32 闭环回放（下一轮在上一轮返回后才发）时 E 的 TTFT p90 比 R 高 12–18%（两个作业），多出来的是排在其它请求 prefill 后面的等待，E 的 prefill、等 L2 读、写回耗时都不比 R 多；让 E、R 按同一张发送时刻表回放时，这个差距没有出现（−2%，范围重叠）。v1 上的更大差距（C=64 吞吐 +7–10%、C=32 迁移轮 TTFT −30%）在 v2 上基本消失，主要是 R 变快；
+v1 在 C=64 的偶发崩溃，v2 上 13 臂没有复现。与性能无关的两点：E 的 L2 在 Engine 退出后保留；E 只能在一个 NVL72 域内用。
 
-1. **两者读回的 KV 都正确。** 尾部 logprob 对首次计算的最大偏差：E 从 L2 读回 0.12–0.35，R 0.13–0.26；同一服务 GPU 命中 0.10–0.37，新服务从零重算 0.12–0.36，同一量级（第 1 节）。
-2. **排队不主导 TTFT 时（C=32，L2 读回约占 prompt 的 20%），E 与 R 的吞吐差在 3% 以内**：四种路由下 E ÷ R 为 1.002–1.026。路由策略本身的影响（5–10%）比后端大（第 2、3 节）。
-3. **要从 L2 读回的请求，E 的延迟稳定更低。** C=32、`least_requests` 下 E、R 交错各跑三臂，吞吐相同（945 tok/s），迁移轮（上一轮在另一个 Engine 上）的 TTFT 中位数 E 358 ms、R 512 ms（低约 30%），
-   全部请求的 TTFT 中位数 255 / 293 ms（低 13%），未迁移轮相同；三项延迟里 E 三臂与 R 三臂的范围都不重叠（第 3 节）。
-4. **L2 读回多时（C=64，约占 prompt 的 65%），E 的吞吐高 7–10%、ITL p50 低 12–15%**（只计没崩的臂）。R 的按层读取分组与在途数加倍、或 4 个 rank 各读一份，三种 R 配置的吞吐相差不到 2.5%。
-   把输出固定为 256 token、让每个输出 token 摊到的 L2 读回增到约 3 倍，吞吐差没有放大（E ÷ R = 1.065），R 的 prefill 长 44%（第 2 节）。
-5. **E 偶发崩溃，全在 TP0（GPU 0）**：C=64 时默认配置 23 臂崩 6 次，抓到 dmesg 的都是 Xid 13 CGA 异常；R 11 臂 0 次。把 MoE 后端换成 cutlass、或让 4 个 rank 都跑读拷贝，照样崩、仍只崩 GPU 0；
-   4 节点、每 Engine 16 个 lane 的 cache_aware 也崩过 1 次。出错的 kernel 没有定位（第 6 节）。
-6. **全域 store 写满后（160 GiB，`random` 路由，C=32），结果取决于 E 每节点的 store 布局。** 每节点 NUMA 0 / NUMA 1 各一个 40 GiB store 时，E 比 R 低约 20%（同一对节点交错 6 臂，589 vs 744 tok/s），
-   差在迁移轮的 L2 命中上（76–78% vs 84%），GPU 命中相同；每节点只在写入方的 NUMA 0 开一个 80 GiB store 时，E 与 R 持平（730 vs 744 tok/s，迁移轮命中 83–85% vs 84%），1 h 运行也持平（813 vs 791 tok/s）。
-   两种布局只差在有没有只作溢写区的 NUMA 1 store，它写满后淘汰 0 次（第 4 节）。
-7. **单个请求从 L2 恢复，R 的开销是 E 的 1.8–2.0 倍**（0.32–0.74 s 对 0.17–0.42 s），单个请求单独跑时落到 TTFT 上只差 2–6%（第 5 节）。
-8. **两者在 DSA 上都只由 TP rank 0 存一份**，同样的主机内存放得下同样多的前缀（第 1 节）。
+### 关键指标
 
-## 比较的两种后端
+只列直接支撑结论的 v2 数据（两节点）；臂、作业、范围与重叠的含义见表下「读表」。
+含 v1 与只在 v1 上测过的场景的全部指标见文末[「完整指标表」](#完整指标表)。
 
-sglang 侧两者走同一条路：关 HiCache、开 direct external linker、`--hicache-write-policy write_through`。
-GLM-5.2 的 DSA KV 在各 TP rank 上相同，两个 linker 都只让 rank 0 写（`offload_owner = not rank_replicated or tp_rank == 0`），读回时 rank 0 读、逐层广播给其余 rank（E 配 `"broadcast": true`，R 开 `--enable-linker-mla-dedup`）。
+| 比较项 | E | R | E 相对 R | 详见 |
+|---|---|---|---|---|
+| 吞吐 out tok/s，C=32（两个作业）| 990；990 | 999；995 | 持平（−1%；−0.5%）| §3 |
+| 吞吐 out tok/s，C=64 | 1,388 | 1,374 | 持平（+1%）| §2 |
+| 吞吐 out tok/s，L2 写满 | 813 | 817 | 持平（−0.4%）| §4 |
+| C=64 读 L2 的那一步：迁移轮 prefill p50 / ITL p50 | 212 / 22.1 ms | 244 / 23.0 ms | **−13% / −4%**（都不重叠）| §2 |
+| 单请求从 L2 恢复的开销（单节点，前缀 128K–512K）| 0.12–0.39 s | 0.26–0.48 s | R 是 E 的 1.24–2.15 倍；TTFT 只差 1–2% | §5 |
+| C=32 全部请求 TTFT p90：闭环两个作业；按同一张发送时刻表回放 | 1,376–1,567；1,534–1,831；1,359–1,392 ms | 1,232–1,269；1,339–1,617；1,251–1,601 ms | **+18%**（不重叠）；+12%（重叠）；−2%（重叠）| §3 |
+| 读回正确性：尾部 logprob 偏差 | 0.11–0.27 | 0.13–0.21 | 同一量级（从零重算 0.13–0.28）| §1 |
+| C=64 崩溃 | 0 / 13 臂 | 0 / 3 臂 | v1 的崩溃没有复现（v1 E 默认配置 6 / 23 臂，写回在 TP1 时 6 / 6 臂）| §6 |
 
-| | E：本分支的 `egm` | R：Mooncake Store，上游 main `66fb940e` |
-|---|---|---|
-| linker | `--unified-cache-external-linker-backend dynamic`，`EGMDirectLinker`；配置 `"write_store"`（本节点 NUMA 0 的 store）、`"master"`、`"broadcast": true` | `--unified-cache-external-linker-backend mooncake`；`protocol` 为 `rdma`，每节点 4 个 RoCE VF；按层读取 4 层一组、2 组在途（本分支的 `load_layers_per_call` / `load_inflight`）|
-| L2 内存 | 每节点每 NUMA 一个 store 进程，持有 Grace 内存；每域一个 EGM master | 每个 TP rank 进程向 Mooncake 挂一个 segment（主机内存，`global_segment_size` 由 sglang 按 TP 均分）；一个 Mooncake master |
-| 数据怎么搬 | rank 0 的 GPU 发拷贝 kernel（`kv_peer_read`），经 NVLink / C2C 读写 Grace 内存 | 网卡经 RDMA 直接读写 rank 0 的显存，GPU 不发拷贝 kernel |
-| 写到哪 | 本节点 NUMA 0 的 store；不淘汰就放不下时，写到 master 选的有空闲的 store（溢写）；全都满了，在本节点 NUMA 0 按 LRU 淘汰 | master 在全部 segment 里随机放置（默认策略；sglang 没传 `preferred_segments`）|
-| 淘汰 | 只在写入方本地的 store 内，按页 LRU | master 全局：用量超过 90% 时每轮淘汰约 5% |
-| 查找与读 | 查找（问 master）不加 Pin；读前按 store `acquire`，整批加 Pin | 查找（`batch_exists_v2`）不发租约；读前 `batch_get_session_start`，master 发读租约 |
-| 每页对象 | 1 个（latent KV 与 indexer K 在一起）| 2 个（KV、indexer K 各一个）|
-| Engine 退出后 | KV 留在 store 进程里，新 Engine 能读回 | segment 是 Engine 进程的内存，随进程释放 |
+**读表**：
 
-- **R 的显存注册**：节点没有 nvidia-peermem。sglang 的 Mooncake linker 把 GPU 上的 KV 池注册给 Mooncake（`register_buffer`，失败即报错），
-  Mooncake `66fb940e` 对显存在没有 peermem 时导出 dma-buf（`cuMemGetHandleForAddressRange`）再 `ibv_reg_dmabuf_mr`；运行中注册没有报错。
-  日志里每个 rank 16 MiB 的 `Registering local memory` 是 Mooncake client 的本地缓冲，不是 KV 池。
-- R 不是本目录脚本里的 `BACKEND=mooncake`：那是 Mooncake 的 nvlink transport 加独立的 EGM provider，GB300 上没测。
+- **臂**：一次完整的测量——起服务（L2 清空）、warmup、回放 900 s。**作业**：同一对节点上连续跑的一串臂，E、R 的臂交错排（如 E R R E E R）；不同作业在不同节点对上，数值只在作业内比。
+- **数值**：E、R 两栏是各臂的均值或范围，「x–y」是各臂的最小–最大（恢复开销与 logprob 两行是不同前缀长度之间的范围）；百分比是两边各臂均值之比；「；」分隔不同作业，「/」对应比较项里并列的两项。
+- **重叠 / 不重叠**：E 各臂与 R 各臂的数值范围有没有交叉。不重叠 = E 每一臂都好于（或都差于）R 每一臂；重叠 = 均值之差落在同一后端的臂间波动之内，单凭这个作业定不了方向。
+  臂数少时这只是粗判据：E、R 没有真实差别、各臂可互换时，E 三臂全部高于（或全部低于）R 三臂的概率各是 1/20。
+- **C**：同时回放的会话数（两个 Engine 合计）；`least_requests` 路由下 C=32 / 64 时 L2 读回约占 prompt 的 20% / 65%。
+  **迁移轮**：同一会话的上一轮在另一个 Engine 上，前缀只能从 L2 读回或重算。**L2 写满**：全域 160 GiB、`random` 路由、C=32；其余场景全域 1200 GiB、不写满。
+- **prefill**：请求第一次被调度到 prefill 完成的时间，含从 L2 读回、不含排队。**恢复开销**：同一请求的前缀要从 L2 读回时的 TTFT，减去前缀还在 GPU 上时的 TTFT。
+  **尾部 logprob 偏差**：teacher-forced 算最后 8 个 token 的 logprob，与首次计算之差的最大值。**崩溃**：Engine 因 GPU 异常退出。其它术语见[「指标与术语」](#指标与术语)。
 
-## 环境与负载
+**C=32 的 TTFT p90 多在哪**（闭环两个作业共 12 臂）：**排队**（请求进入 Engine 的等待队列到第一次被调度的时间）超过 0.3 s 的请求每臂 E 68–97 个、R 51–71 个，
+它们的等待有 85–100% 落在其它请求的 prefill 期间。E 的 prefill、等 L2 读、写回耗时都不比 R 多：每千个新 token 的 prefill E 47.9–51.3 ms、R 48.4–51.8 ms；
+**forward 等 L2 读完**（要读 L2 的批次里，前向计算因读还没完成而阻塞的时间）每批 E 1.5–2.0 ms、R 12.2–22.5 ms；**写回**（新算出的 KV 写进 L2）从入队到提交的耗时两边相同。
+第三个作业让 E、R 按同一张发送时刻表回放（早于时刻表的请求在客户端扣住），这个差距没有出现：p90 E 1,359–1,392 ms 落在 R 1,251–1,601 ms 之内，排队超过 0.3 s 的请求 E 64–79、R 65–95；
+六臂的尾部按晚于时刻表的程度（实际发送比时刻表晚多少）排序，与后端无关。闭环下 E 的请求为什么更多地排在别人后面，没有定论。
 
-- **硬件**：GB300 NVL72，每节点 4 GPU + 2 Grace（GPU 0/1 在 NUMA 0，GPU 2/3 在 NUMA 1），单卡 HBM 284,208 MiB（`nvidia-smi`），驱动 580.159.03；
-  计算网络每节点 4 个 RoCE VF，没有 nvidia-peermem。两节点的实验都在同一个 NVL72 域内（ClusterUUID 相同）。
-- **软件**：镜像 `lmsysorg/sglang:nightly-dev-cu13-20261103-797af717`（sglang-kernel 0.4.10、flashinfer 0.7.2、torch 2.14.1+cu130）；
-  sglang 为本分支 `0ae90de3a0`，Rust 扩展取自该镜像（崩溃排查另加过默认关闭的调试开关，见第 6 节）；
-  Mooncake 上游 main `66fb940e`（0.3.14），自编 master 与 Python store 扩展；`sglang_router` 0.3.2；[agentx-harness](https://github.com/SemiAnalysisAI/agentx-harness) 1.0.13。
-- **模型与服务**：`nvidia/GLM-5.2-NVFP4`（HF `53e0691e`），每节点一个 TP4 Engine；overlap 调度、CUDA Graph、chunked prefill 16384、page size 64、fp8 KV、上下文 262,144，
-  其余用默认（`--mem-fraction-static` 自动取 0.901）。每个 Engine 的 GPU KV 池约 3.15M token（E 3,148,736，R 3,162,432）。
-- **与 cookbook 的差别**（`GLM-5.2.mdx` 的 GB300 NVFP4 agentic 配方）：cookbook 的聚合 TP4 配方只有并发 1 一个点（MTP 4-1-5、HiCache 100 GB/rank、chunked prefill 8192、上下文 1M），
-  更高并发的都是 PD 分离；这里是两个聚合 TP4 Engine，并发 16–64。没开 MTP（linker 不覆盖 MTP 的 draft 层）；L2 用 E / R，没开 HiCache
-  （direct linker 不能与 `--enable-hierarchical-cache` 同开）；router 用 `sglang_router`，不是 Dynamo。
-- **L2 容量**：E 每节点 2 × 300 GiB store，全域 1200 GiB；R 每个 TP rank 150 GiB segment，全域 8 × 150 = 1200 GiB。写满实验另见第 4 节。
-- **负载**：agentx-harness 回放真实的 Claude Code 会话（`semianalysis_cc_traces_weka_062126_256k`，393 条会话，单个请求不超过 256K token），
-  多轮、闭环、保留轮间的思考时间；两个 Engine 前面一个 router；先 warmup，再测 900 s。
+### 主要结论
 
-  ```bash
-  agentx profile --url http://<router> --endpoint-type chat --model <served-model-name> \
-    --tokenizer <GLM-5.2-NVFP4 路径> --public-dataset semianalysis_cc_traces_weka_062126_256k \
-    --concurrency <C> --benchmark-duration 900 --max-context-length 262144 \
-    --use-server-token-count --random-seed 20261108
-  ```
+1. **吞吐：v2 上 E 与 R 持平。** C=32（L2 读回约占 prompt 20%）E ÷ R = 0.99，C=64（约 65%）1.01，L2 写满 1.00；同一后端各臂之间的波动（1–8%）不比后端之间的差小。
+   v1 上 C=64 时 E 高 7–10%，同时 R 的 ITL 高 12–15%；v2 上 R 的 ITL 只高 4%，吞吐差也随之基本消失（第 2、3、4 节）。
+2. **延迟：E 在要读 L2 的那一步上仍稳定更快，但幅度变小。** v2、C=64：迁移轮 prefill 中位数 212 vs 244 ms（−13%）、ITL 中位数 22.1 vs 23.0 ms（−4%），三臂对三臂范围不重叠；
+   TTFT 中位数低 17%、迁移轮 TTFT 中位数低 19%，但各臂波动大、范围重叠。C=32 的两个作业里迁移轮 prefill 中位数低 3% 和 15%（v1 低 34%；R 从 v1 的 382 ms 降到 217–236 ms），forward 等 L2 读完的时间每批均值 E 1.5–2.0 ms、R 12.2–22.5 ms；
+   全部请求的 TTFT p90 E 反而高 18% 和 12%：多出来的是排在其它请求 prefill 后面的等待，每千个新 token 的 prefill 时间两者相同。
+   第三个 C=32 作业按同一张发送时刻表回放，E 的 p90 与排队数落在 R 的范围内（−2%），六臂的尾部按到达时刻排序、与后端无关；闭环下的差距从哪来没有定论（第 2、3 节）。
+   E 在 load 上对齐 R 的三项改动（O5）在 C=32、C=64 都测不出效果，现在默认关。
+3. **单个请求从 L2 恢复，R 的开销是 E 的 1.24–2.15 倍**（v2：0.26–0.48 s 对 0.12–0.39 s；v1 1.8–2.0 倍），单个请求单独跑时落到 TTFT 上只差 1–2%（v1 2–6%）。
+   E 读 L2 的时间两个版本相同；v2 上 R 的恢复开销降了 18–35%。同一个 Mooncake 改走 NVLink + EGM，恢复开销比走 RDMA 还多 29–42%：E 的恢复开销低不是「走 NVLink」本身带来的（第 5 节）。
+4. **L2 写满后（全域 160 GiB，`random` 路由，C=32）v2 上 E 与 R 持平**：每节点两个 store 轮流写入与淘汰时 813.1 vs 816.6 tok/s，只开一个 store 813.3；两个 store 都在淘汰，读失败与客户端出错都是 0。
+   v1 的默认布局里每个 Engine 只写本节点 NUMA 0 的 store，第二个 store 只接收溢写（本地放不下时写到别的 store）、写满后不再淘汰，迁移轮 L2 命中低（76–78% vs 84%），吞吐比 R 低约 20%（20 分钟）/ 3–4%（1 h）（第 4 节）。
+   打开可选的写回后前缀刷新（`touch_prefix`，默认关），未命中比不开低 1.5–2.6 个百分点、比 R 低约 1.9 个百分点，吞吐比不开高 7%、比 R 高 2%（范围重叠）；各 2 臂，不写满时的开销没测（第 4 节）。
+5. **v1 的偶发崩溃在 v2 上没有复现。** v1 上 C=64 默认配置 23 臂崩 6 次，全在做写回的 GPU 上（默认 TP0；把写回换到 TP1，崩溃跟到 GPU 1），都是 Xid 13 CGA 异常（GPU 驱动报的 SM 异常，只会出自以 thread block cluster 启动的 kernel），出错的 kernel 没有定位；R 11 臂 0 次。
+   v2（SGLang 1.0 + 新镜像）上 C=64 的 E 共 13 臂 0 次：写回在默认的 TP0 7 臂（其中 4 臂是 O5 开 / 关对照），v1 最易崩的配置（写回在 TP1，v1 6 臂全崩）6 臂，其中 2 臂是同样的 kernel 写回。
+   是换树还是换镜像消除了触发条件没有分开。写回改走 copy engine（GPU 上的 DMA 拷贝，不占 SM；默认关）吞吐与 ITL 不变，可作防御（第 6 节）。
+6. **两者读回的 KV 都正确。** 尾部 logprob 对首次计算的最大偏差（v2）：E 从 L2 读回 0.11–0.27，R 0.13–0.21，R 走 NVLink + EGM 0.09–0.20；从零重算 0.13–0.28，同一量级（v1 同样，第 1 节）。
+7. **两者在 DSA 上都只由 TP rank 0 存一份**（DSA 是 GLM-5.2 用的稀疏注意力，它的 KV 在各 TP rank 上相同），同样的主机内存放得下同样多的前缀（第 1 节）。
 
-| 指标 | 含义 |
-|---|---|
-| C | 同时回放的会话数（两个 Engine 合计）|
-| out tok/s | 测量阶段两个 Engine 合计的输出吞吐；E ÷ R 为两者之比 |
-| 命中 | `cached_tokens ÷ prompt_tokens`；按来源分 GPU 与 L2（sglang `/metrics` 的 device / host）|
-| 迁移轮 | 同一会话的上一轮在另一个 Engine 上的轮次。它的前缀不在本 Engine 的 GPU 上，只能从 L2 读回或重算 |
-| 排队占 TTFT | pooled = Σ排队 ÷ ΣTTFT（由少数长等待主导）；median = 逐请求「排队 ÷ TTFT」的中位数 |
-| 路由 | `sglang_router` 的 `cache_aware`（前缀亲和）、`random`；`least_requests` = `power_of_two` 加 `SGLANG_ROUTER_P2C_LOAD_METRIC=least_requests`（按 router 在途请求数）；`p2c_tokens` = 同上取 `tokens`（按 Engine 上报的已用 KV 与排队 token）|
+## 适用范围与已知限制
 
-## 实测
+- 除第 3 节的一组 Engine 摘除用了四节点外，都在两个节点（两个 TP4 Engine）上跑；更大规模没测。
+- 写满只测了全域 160 GiB、`random` 路由、C=32；更大容量、`cache_aware` 路由下的写满没测。最长运行 1 h。
+- C=64 的 E / R 对比只计没崩的 E 臂；R 在 C=64 共 11 臂（含输出固定 256 的 4 臂）没有崩。
+- E 只能在一个 NVL72 域内用：linker 启动时比对 ClusterUUID，拒绝别的域的 store。R 走 RDMA，没有这个限制。跨域在 GB300 上没测。
+- HiCache 在 GB300 上没测；PD 分离、MTP 没测（linker 不覆盖 MTP 的 draft 层）。
+- 只测了 GLM-5.2-NVFP4（MLA / DSA，每 token 的 KV 小）；每 token KV 大的模型没测。
+- 读失败的兜底是撤回请求、整段重算，代价可以很大（写满时一个 233K token 的请求从零算）；正在分块 prefill 的请求不重排、以 503 结束（第 4 节）。v2 查找时就加租约，写满的 6 臂里没有出现读失败；503 的处理本身没改。
+- E 的 store 用 HOST_NUMA 内存（`cuMemCreate`），申请多次失败：该 NUMA 空闲 163–195 GiB、页缓存 250 GiB 以上时，150–300 GiB 的申请报 `CUDA_ERROR_OUT_OF_MEMORY`，重试或缩小容量后起来；原因没查。
+- **R 的配置边界**：R 用的是 Mooncake 默认放置（全域随机），sglang 没传 `preferred_segments`，本地优先的 R 没测；
+  R 只测了「segment 由 Engine 进程提供」的部署，由独立进程提供 segment 的 R 在 GB300 上没测。
+
+## 实测细节
 
 ### 1. 正确性
 
@@ -106,6 +113,9 @@ master 的功能检查全部通过：经 master 发现另一节点的 store、�
 | 新 Engine，不开 L2、从零重算 | 0.178 | 0.325 | 0.362 |
 
 R 的日志里四个 rank 都是 `rank_replicated=True`，只有 TP0 `offload_owner=True`：R 在 DSA 上也只由 rank 0 写一份。
+
+**v2**（单节点，前 8 层，做法同上；对首次计算的最大差，2048 / 16384 / 32768）：E 新 Engine 读后广播 0.159 / 0.185 / 0.265、各 rank 各读 0.214 / 0.108 / 0.140，
+重算 0.166 / 0.126 / 0.243；R flush 后读回 0.142 / 0.132 / 0.205，重算 0.151 / 0.253 / 0.276；R 走 NVLink + EGM（每 rank 8 GiB EGM pool）flush 后读回 0.088 / 0.196 / 0.194，重算 0.182 / 0.124 / 0.321。全部整段命中。
 
 ### 2. 并发与排队（`least_requests` 路由，store 未写满）
 
@@ -139,6 +149,23 @@ R 的三种配置之间相差不到 2.5%；E ÷ R 默认 = 1.098。
 
 E ÷ R 默认 = 1.065，不比自然输出长度时大；R 的 prefill 长约 0.6 s（+44%），decode 长约 0.6 s（+8%）。命中各臂都是 91.6–92.9%，没有崩溃。
 
+**v2 的 C=64**（又一对节点，E R R E E R 交错；E store 300 / 300 GiB、R 每 rank 150 GiB，R 的按层读取用 v2 默认；E 用默认配置：写回在 TP0、kernel、64 个 block）：
+
+| 臂（顺序）| out tok/s | TTFT p50 / p90 ms | 迁移轮 TTFT p50 ms | 迁移轮 prefill p50 ms | ITL p50 / p99 ms | E2E p50 s |
+|---|---|---|---|---|---|---|
+| E（1）| 1,394.0 | 1,390 / 13,897 | 668 | 224 | 22.0 / 67.0 | 11.3 |
+| R（2）| 1,380.4 | 1,112 / 14,546 | 646 | 242 | 23.1 / 60.3 | 11.6 |
+| R（3）| 1,358.2 | 1,348 / 14,216 | 840 | 237 | 23.0 / 72.2 | 12.2 |
+| E（4）| 1,402.5 | 892 / 12,606 | 648 | 215 | 22.2 / 62.0 | 10.8 |
+| E（5）| 1,367.4 | 698 / 14,995 | 416 | 198 | 22.1 / 62.0 | 11.5 |
+| R（6）| 1,381.9 | 1,118 / 14,529 | 658 | 252 | 22.9 / 77.0 | 11.7 |
+
+- 平均 E / R：吞吐 1,388.0 / 1,373.5 tok/s（E ÷ R = 1.011，范围重叠）；TTFT p50 993 / 1,193 ms、迁移轮 TTFT p50 577 / 715 ms（各低 17%、19%，范围重叠）；
+  迁移轮 prefill p50 212 / 244 ms（−13%）、ITL p50 22.1 / 23.0 ms（−4%），这两项三臂对三臂范围不重叠；E2E p50 11.2 / 11.8 s。
+- 命中 91.1–92.2%，迁移率 41–44%，迁移轮命中 97%。E 的 NUMA 0 store 在测量开始后 347–669 s 写满，之后溢写到 NUMA 1；全域没写满，R 的 master 占用约 940 GiB、没有淘汰。
+- 6 臂 0 出错、0 崩溃。
+- 与 v1（上表 C=64，另一些节点）比：v1 E ÷ R 1.07–1.10、ITL p50 E 23.3–23.8 / R 26.4–27.6 ms；v2 R 的 ITL 降得比 E 多（约 14% 对 6%），吞吐差随之缩到约 1%。
+
 ### 3. 路由（C=32，store 未写满）
 
 | 路由 | 迁移率 | E / R out tok/s | E ÷ R | TTFT p50 ms E / R | 排队占 TTFT（pooled）E / R | ITL 均值 ms E / R | 每 Engine L2 读回 token | 迁移轮 prefill 均值 s E / R |
@@ -166,7 +193,67 @@ E ÷ R 默认 = 1.065，不比自然输出长度时大；R 的 prefill 长约 0.
 - 平均：吞吐 E 945.2 / R 945.3 tok/s；TTFT p50 255 / 293 ms；迁移轮 TTFT p50 358 / 512 ms；迁移轮 prefill p50 254 / 382 ms。E 三臂与 R 三臂在后三项上范围不重叠。
 - 同一后端各臂之间迁移轮 TTFT p50 差 10–20%，E 与 R 之间差约 150 ms。ITL p50 E 低约 2%，TTFT p90 低约 6%。
 
-**Engine 摘除（4 节点）**：4 个 TP4 Engine（每节点一个），`cache_aware`、C=64（每 Engine 16 个 lane），store 每节点 150 / 150 GiB（全域不写满）；测量第 450 s 从 router 摘掉一个 Engine（store 不动）。同一组节点按 E R R E 交错：
+**v2 的 TTFT 重复臂**（v2，又一对节点，同样 `least_requests`、C=32、E R R E E R；全域 1200 GiB 不写满）：迁移率 33–36%，命中 92.0–92.9%，迁移轮命中都是 97%。
+
+| 臂（顺序）| out tok/s | TTFT p50 / p90 ms | 未迁移轮 TTFT p50 ms | 迁移轮 TTFT p50 ms | 迁移轮 prefill p50 ms | ITL p50 ms |
+|---|---|---|---|---|---|---|
+| E（1）| 989.6 | 224 / 1,567 | 178 | 309 | 197 | 17.3 |
+| R（2）| 993.0 | 225 / 1,232 | 179 | 291 | 204 | 17.2 |
+| R（3）| 1,002.9 | 225 / 1,269 | 179 | 337 | 224 | 17.0 |
+| E（4）| 998.0 | 246 / 1,376 | 182 | 334 | 229 | 17.1 |
+| E（5）| 981.3 | 223 / 1,463 | 182 | 289 | 205 | 17.2 |
+| R（6）| 1,002.0 | 227 / 1,237 | 181 | 324 | 224 | 16.8 |
+
+- 平均 E / R：吞吐 989.6 / 999.3 tok/s；TTFT p50 231 / 226 ms；迁移轮 TTFT p50 311 / 317 ms；迁移轮 prefill p50 210 / 217 ms。这几项 E 三臂与 R 三臂的范围重叠。
+- TTFT p90 E 1,376–1,567 ms、R 1,232–1,269 ms，范围不重叠（E 高约 18%）；拆解见下面的第二个作业。
+- 与 v1 比，两者都变快，R 变得更多：迁移轮 prefill p50 E 254 → 210 ms、R 382 → 217 ms；吞吐 E 945 → 990、R 945 → 999 tok/s（v1 与 v2 在不同节点上）。
+- 6 臂 0 出错，E 的读失败 0。
+
+**v2 的第二个 C=32 作业**（又一对节点，E R E E R E 交错；E 带 O5 的三项 load 改动，其中 linker 冻结 GC 开、关各 2 臂；所有臂记录超过 20 ms 的 GC）：
+
+| 臂（顺序）| E 的 linker 冻结 GC | out tok/s | TTFT p50 / p90 ms | 迁移轮 TTFT p50 ms | 迁移轮 prefill p50 ms | ITL p50 ms |
+|---|---|---|---|---|---|---|
+| E（1）| 开 | 998.7 | 232 / 1,534 | 305 | 199 | 17.1 |
+| R（2）| — | 988.7 | 229 / 1,339 | 323 | 220 | 17.7 |
+| E（3）| 关 | 981.1 | 211 / 1,616 | 285 | 185 | 16.7 |
+| E（4）| 关 | 1,002.3 | 223 / 1,831 | 317 | 217 | 17.2 |
+| R（5）| — | 1,000.5 | 235 / 1,617 | 366 | 251 | 17.4 |
+| E（6）| 开 | 976.5 | 229 / 1,646 | 286 | 197 | 17.0 |
+
+- 平均 E / R：吞吐 989.7 / 994.6 tok/s；迁移轮 TTFT p50 298 / 345 ms（−13%）；迁移轮 prefill p50 200 / 236 ms（−15%）；TTFT p90 1,657 / 1,478 ms（+12%，范围重叠）。6 臂 0 出错，E 的读失败 0。
+- **TTFT p90 多在哪**（两个作业共 12 臂）：
+  - 每千个新 token 的 prefill 时间 E 47.9–51.3 ms、R 48.4–51.8 ms；prefill 占墙钟时间都是 13–16%。
+  - 排队超过 0.3 s 的请求 E 68–97 个、R 51–71 个（每臂约 1,290 个请求；两个作业里 E 的每一臂都多于 R 的每一臂）。
+    它们的等待有 85–100% 落在其它请求的 prefill 期间，是在等前面的 prefill，不是被准入条件卡住。
+  - forward 等 L2 读完（sglang `linker_forward_wait_seconds`，每个读 L2 的批次；两边都不含读完后的逐层广播）：E 均值 1.5–2.0 ms，R 12.2–22.5 ms。
+    写回从排队到提交（`linker_offload_duration_seconds`）：E 均值 169–212 ms，R 183–213 ms，相同。
+  - GC：sglang 在服务预热后对 tokenizer、scheduler、detokenizer 都冻结 GC（`/freeze_gc`），E、R 的所有臂都一样。
+    测量期 E 没有超过 20 ms 的 GC，R 有 1 次（21 ms）。E 的 linker 冻结 GC 开、关时 p90 分别是 1,534 / 1,646 与 1,616 / 1,831 ms，在臂间波动之内。
+  - 负载是闭环的：下一轮在上一轮的响应之后、隔 trace 记录的思考时间发出，到达时刻随之前请求的完成时刻变。
+    E 的请求为什么更多地排在别人的 prefill 后面，没有定论。
+
+**v2 的第三个 C=32 作业：按同一张发送时刻表回放**（又一对节点，R E E R R E 交错；E 的 O5 三项关；全域 1200 GiB 不写满）。
+前两个作业是闭环回放，各臂的到达时刻随自己的完成时刻变：第二个作业各臂相对其中一臂，发送时刻偏移的 p10 / p90 是 −13 ~ −17 / +10 ~ +12 s。这个作业让 6 臂按同一张时刻表发：
+时刻表取第二个作业里 R 的第 2 臂各请求的发送时刻，每个请求（按会话与轮次对应）不早于它在时刻表里的时刻，早于这个时刻就在客户端扣住；
+上一轮返回后仍按 trace 的思考时间等待，所以比时刻表慢的请求追不回来，各臂越跑越晚（**晚于时刻表** = 实际发送 − 时刻表里的时刻）。
+
+| 臂（顺序）| out tok/s | TTFT p50 / p90 ms | 排队超过 0.3 s 的请求 | 迁移轮 TTFT p50 ms | 迁移轮 prefill p50 ms | 晚于时刻表 p50 / p90 s |
+|---|---|---|---|---|---|---|
+| R（1）| 1,000.3 | 225 / 1,350 | 65 | 299 | 193 | 3.35 / 13.1 |
+| E（2）| 1,001.3 | 220 / 1,376 | 71 | 293 | 197 | 0.46 / 13.7 |
+| E（3）| 968.9 | 224 / 1,392 | 79 | 299 | 204 | 0.95 / 12.2 |
+| R（4）| 989.3 | 218 / 1,251 | 66 | 290 | 190 | 3.05 / 14.7 |
+| R（5）| 980.0 | 233 / 1,601 | 95 | 311 | 211 | 1.14 / 14.2 |
+| E（6）| 990.6 | 223 / 1,359 | 64 | 292 | 192 | 2.99 / 13.4 |
+
+- 平均 E / R：吞吐 986.9 / 989.9 tok/s（E ÷ R 0.997）；TTFT p90 1,375 / 1,401 ms（−2%），E 三臂落在 R 三臂的范围之内；排队超过 0.3 s 的请求 E 64–79、R 65–95，范围重叠。
+  前两个作业里 E 的 p90 高 12–18%，这里没有出现。
+- 六臂的尾部按晚于时刻表的程度排序，与后端无关：晚得最少的三臂（E 两臂、R 一臂，中位数 0.46–1.14 s）排队数与 p90 是六臂里最高的三个，晚得最多的三臂（2.99–3.35 s）是最低的三个。
+- 每千个新 token 的 prefill E 48.3–50.0 ms、R 49.3–50.8 ms；排队超过 0.3 s 的请求，等待有 69–100% 落在其它请求的 prefill 期间。
+- 回放没有把发送时刻对齐：6 臂晚于时刻表 p90 12.2–14.7 s。6 臂 0 出错，dmesg 没有新的 Xid。
+- 闭环下 E 的请求为什么更多地排在别人后面，仍然没有定论。第二个作业里，各臂相对 R 第 2 臂的发送偏移中位数 E 四臂 −1.7 ~ +1.7 s、另一 R 臂 −0.9 s，看不出 E 整体更早发。
+
+**Engine 摘除（4 节点）**：4 个 TP4 Engine（每节点一个），`cache_aware`、C=64（每 Engine 16 个并发会话），store 每节点 150 / 150 GiB（全域不写满）；测量第 450 s 从 router 摘掉一个 Engine（store 不动）。同一组节点按 E R R E 交错：
 
 | 臂（顺序）| out tok/s | TTFT p50 ms | 摘除后 0–120 s 吞吐 | 被摘除挪走的轮：数 / 命中 / TTFT 均值 | 迁移轮：数 / TTFT p50 ms |
 |---|---|---|---|---|---|
@@ -230,11 +317,63 @@ E 单 store = 每节点只在写入方的 NUMA 0 开一个 80 GiB store，没有
 - 另一次 1 h 的 E 默认 / R 对比（每臂测 3600 s，又一对节点）：E 746.3、R 773.4 tok/s（R ÷ E = 1.036），E 的 NUMA 1 读入占比在最后 15 分钟降到 1–3%。
 - 1 h 臂里三种布局的吞吐差（3–6%）比 20 分钟的 6 臂（约 20%）小；1 h 臂的服务端排队占 TTFT 51–55%，20 分钟臂 62–71%。
 
+**v2：两个 store 轮流写入与淘汰**（又一对节点，v2，全域 160 GiB、`random`、C=32，按表中顺序交错 6 臂）。v2 的 E 有三处与上面不同：
+store 按批淘汰（一次写入的页从前缀尾部先淘汰），查找时就对命中页加租约（约 10 s，不显式释放），
+以及 linker 配置 `"write_stores": [0, 1]`：本节点两个 NUMA 的 store 都写，满了在两个 store 里轮流淘汰（不配时仍只写 NUMA 0，前两处对所有 E 臂生效）。
+E 两个 store = 每节点 NUMA 0 / NUMA 1 各 40 GiB 并打开 `write_stores`；E 一个 store = 每节点只在 NUMA 0 开一个 80 GiB store；R = 每个 TP rank 20 GiB segment（R 的按层读取用 v2 默认）。
+
+| 臂（顺序）| 部署 | out tok/s | TTFT p50 / p90 ms | GPU / L2 命中 | 未命中 | 迁移轮命中 | 迁移轮 TTFT p50 ms |
+|---|---|---|---|---|---|---|---|
+| 1 | E 两个 store | 795.0 | 242 / 6,373 | 70.8% / 11.7% | 17.6% | 83% | 382 |
+| 2 | E 一个 store | 843.4 | 216 / 5,566 | 73.5% / 11.1% | 15.4% | 88% | 260 |
+| 3 | R | 824.2 | 225 / 6,617 | 75.0% / 8.7% | 16.3% | 83% | 309 |
+| 4 | R | 809.0 | 221 / 6,149 | 72.4% / 9.9% | 17.6% | 86% | 253 |
+| 5 | E 一个 store | 783.2 | 225 / 9,955 | 69.4% / 14.9% | 15.8% | 86% | 265 |
+| 6 | E 两个 store | 831.1 | 223 / 4,998 | 74.1% / 10.5% | 15.4% | 86% | 250 |
+
+- 平均 E 两个 store 813.1、E 一个 store 813.3、R 816.6 tok/s；同一部署两臂之间差 4–8%，比部署之间的差大。迁移率 49–52%。
+- E 两个 store 的臂里，每个 store 写满（NUMA 0 在测量开始后 47–58 s、NUMA 1 在 81–114 s）后各淘汰 6.1–7.4 万页；rank 0 的读入页 47–56% 来自 NUMA 1。
+- 6 臂 0 出错；E 臂的读失败 0 次（两节点全部服务日志），没有出现查找与 Pin 之间被淘汰。R 的 master 每臂 108–115 轮淘汰、56–60 万个对象，分配失败 0、读取查询失败 0。dmesg 没有新的 Xid。
+
+**v2：写回后刷新整条前缀**（可选 `touch_prefix`，默认关；又一对节点，全域 160 GiB、`random`、C=32，按表中顺序交错 6 臂；E 都是两个 store 轮流写入）。
+从 GPU 命中的页不会碰到它在 store 里的副本，长期复用的前缀头因此在 LRU 里最先变旧、最先被淘汰，之后别的 Engine 查找时停在缺失的头上。
+打开后，每条写回链提交后 linker 让持有这条前缀页的 store 各刷新一次（每个 store 一次请求，不加 Pin），store 把这些页移到 LRU 最新的一端，尾部先、头部最后。
+
+| 臂（顺序）| 部署 | out tok/s | TTFT p50 / p90 ms | GPU / L2 命中 | 未命中 | 迁移轮命中 | 迁移轮 TTFT p50 ms |
+|---|---|---|---|---|---|---|---|
+| 1 | E 两个 store | 787.0 | 217 / 6,274 | 71.1% / 11.0% | 17.9% | 83% | 284 |
+| 2 | E 两个 store + 刷新 | 818.0 | 229 / 5,728 | 70.8% / 13.8% | 15.4% | 85% | 269 |
+| 3 | R | 829.2 | 219 / 5,831 | 73.6% / 9.1% | 17.3% | 84% | 281 |
+| 4 | R | 813.5 | 255 / 6,680 | 71.4% / 11.3% | 17.3% | 85% | 317 |
+| 5 | E 两个 store + 刷新 | 862.7 | 220 / 6,521 | 73.0% / 11.7% | 15.3% | 85% | 288 |
+| 6 | E 两个 store | 782.7 | 233 / 6,287 | 70.4% / 12.8% | 16.8% | 83% | 382 |
+
+- 平均 E + 刷新 840.4、E 不刷新 784.9、R 821.4 tok/s：刷新比不刷新高 7%（两臂对两臂不重叠），比 R 高 2%（重叠）。
+  未命中刷新 15.3–15.4%、不刷新 16.8–17.9%、R 17.3%，两两都不重叠；迁移轮要新算的 token 均值刷新 12.9–13.2K、不刷新 14.6–14.7K、R 12.9–13.5K。
+- 不刷新的 E 在这个作业里比 R 低 4.4%（不重叠）；上面那组 6 臂里同样的部署与 R 持平，同一部署两臂之间的差在那里是 4–8%。
+  每种部署只有 2 臂：没有真实差别时，2 臂对 2 臂在某一侧完全分开的概率是 1/6。
+- 刷新臂每个节点每臂刷新 1,853–1,919 次（与写回次数相同），失败 0。各 store 在测量开始后 46–53 s（NUMA 0）、81–114 s（NUMA 1）写满，之后每个 store 淘汰 6.1–7.2 万页。
+  6 臂 0 出错、读失败 0，dmesg 没有新的 Xid。
+- 不写满时多发刷新请求的开销没测。
+
 ### 5. 单请求从 L2 恢复的开销
 
 单节点一个 Engine（上下文 524,288），没有别的负载。每个场景 C 个请求同时发，各带 N token 的 prompt，其中 90% 是已缓存的前缀，输出 512 token（贪婪、`ignore_eos`）；
 l1 = 前缀还在 GPU 缓存里，l2 = 前缀先被填充请求（合计 1.3 倍 KV 池）挤出 GPU、再从 L2 读回。每个场景 3 轮，比平均 TTFT。
 E 每 NUMA 300 GiB store 加 master；R 每个 TP rank 150 GiB segment，单节点上 RDMA 走网卡自环。
+
+**v2**（又一个节点）：
+
+| 场景（N × C）| E TTFT l1 / l2 s | E 恢复开销 l2 − l1 | R TTFT l1 / l2 s | R 恢复开销 | 开销 R ÷ E | l2 TTFT R ÷ E |
+|---|---|---|---|---|---|---|
+| 128K × 8 | 3.434 / 3.746 | 0.31 s（×1.091）| 3.424 / 3.820 | 0.40 s（×1.116）| 1.27 | 1.020 |
+| 256K × 2 | 2.996 / 3.119 | 0.12 s（×1.041）| 2.926 / 3.190 | 0.26 s（×1.090）| 2.15 | 1.023 |
+| 512K × 2 | 7.779 / 8.165 | 0.39 s（×1.050）| 7.777 / 8.254 | 0.48 s（×1.061）| 1.24 | 1.011 |
+
+- E 的 linker 读时间与 v1 相同（下表之后的记录）；R 的恢复开销比 v1 低 18–35%（v2 默认按层读取 8 层一组、4 个线程，v1 4 层一组、2 组在途）。
+- l1 的 TTFT 比 v1 低 21–41%：v2 的 prefill 本身变快，恢复开销在 l2 TTFT 里的占比因此略升（E 4–8%，R 6–9%）。
+
+**v1**：
 
 | 场景（N × C）| E TTFT l1 / l2 s | E 恢复开销 l2 − l1 | R TTFT l1 / l2 s | R 恢复开销 | 开销 R ÷ E | l2 TTFT R ÷ E |
 |---|---|---|---|---|---|---|
@@ -245,16 +384,27 @@ E 每 NUMA 300 GiB store 加 master；R 每个 TP rank 150 GiB segment，单节�
 - 每组都按预期命中（l1 整段在 GPU；l2 GPU 命中 0、整段从 L2 读回），没有加载失败，dmesg 没有新的 Xid。
 - E 的 linker 记录：一组请求合计读回 7,200 页约 0.13–0.14 s（256K × 2），14,400 页约 0.22 s（512K × 2）、0.30–0.33 s（128K × 8）；查找最长 4–15 ms。
 - 落到 TTFT 上的差距不随前缀变长而变大：128K 时 5.8%，512K 时 2.2%。
+- **R 走 NVLink + EGM**（v2，上游 sglang 的 `enable_egm_store_pool` + Mooncake `protocol: nvlink`，每个 TP rank 的 segment 放在本 NUMA 的 EGM，经 copy engine 传输）：
+  读回正确（尾部 logprob 最大差 0.088–0.196，GPU 命中 0.121–0.170）。恢复开销与同一节点上走 RDMA 的 R 比（两者都是每 rank 100 GiB，又一个节点）：
+
+| 场景（N × C）| R 走 RDMA：TTFT l1 / l2 s | 开销 | R 走 NVLink + EGM：TTFT l1 / l2 s | 开销 | NVLink ÷ RDMA |
+|---|---|---|---|---|---|
+| 128K × 8 | 3.416 / 3.831 | 0.42 s | 3.439 / 4.028 | 0.59 s | 1.42 |
+| 256K × 2 | 2.923 / 3.196 | 0.27 s | 2.978 / 3.330 | 0.35 s | 1.29 |
+| 512K × 2 | 7.789 / 8.278 | 0.49 s | 8.052 / 8.695 | 0.64 s | 1.31 |
+
+  同一个 Mooncake 换成 NVLink + EGM 传输，恢复开销多 29–42%，是上面 E 的 1.7–2.9 倍（E 在另一节点）；E 的恢复开销低不是「走 NVLink」本身带来的。
+  这个部署的 EGM pool 在 Engine 读完权重后才申请：两次以每 rank 150 / 100 GiB 启动时 `cuMemCreate` 报 OOM，在读权重期间持续丢掉权重文件的页缓存后起来（读权重从约 72 s 变成 360 s）。
 
 ### 6. E 在 C=64 的崩溃
 
 - **频率**：默认 MoE 后端下，C=64 的 E 臂 23 臂崩 6 次：拷贝 kernel 64 个 block（默认）时不开 coredump 的 10 臂崩 5、开 coredump 的 4 臂崩 0；16 个 block 时 9 臂崩 1（其中 2 臂是输出固定 256）。
-  R 在 C=64 共 11 臂 0 次；两节点 C=16 / 32 的 17 个 E 臂（含第 4 节写满的臂）没有崩；4 节点、cache_aware、每 Engine 16 个 lane 的 2 个 E 臂崩 1 次（测量第 885 s）。
-  崩溃分布在 9 个不同的 NVL72 机架上（含下面换 MoE、各 rank 各读与 4 节点的崩溃），**全部在 Engine 的 TP0（GPU 0）**；DSA 下默认只有 TP0 跑 EGM 拷贝（读后广播，写回也只由 TP0 做）。
+  R 在 C=64 共 11 臂 0 次；两节点 C=16 / 32 的 17 个 E 臂（含第 4 节写满的臂）没有崩；4 节点、cache_aware、每 Engine 16 个并发会话 的 2 个 E 臂崩 1 次（测量第 885 s）。
+  崩溃分布在 9 个不同的 NVL72 机架上（含下面换 MoE、各 rank 各读与 4 节点的崩溃），**默认配置下全部在 Engine 的 TP0（GPU 0）**；DSA 下默认只有 TP0 跑 EGM 拷贝（读后广播，写回也只由 TP0 做）。
 - **现象**：linker 报 `EGM copy left FAILED_UNCERTAIN: group 0: CUDA error 719` 后 scheduler 退出，这个 Engine 上的请求出错（每次 34–55 个）。
   抓了 dmesg 的 5 次（含下面换 MoE 后端的 1 次）都在同一时刻、同一 GPU 上报 `Xid 13, Graphics SM Cga Exception ... CTA Not Present`，没有 Xid 31（MMU 故障）；最早的 2 次没有抓 dmesg。
 - **源码**：E 的拷贝 kernel `page_row_copy` 不以 thread block cluster 启动，访存只用 `ld.global` / `st.global`。CGA（cluster）异常只会出自以 cluster 启动的 kernel，
-  所以出错的不是这个拷贝 kernel，而是同时在 TP0 上运行的某个 cluster kernel；是哪一个，没有定位。
+  所以出错的不是这个拷贝 kernel，而是同时在同一 GPU 上运行的某个 cluster kernel；是哪一个，没有定位。
 - **排查**（调试开关默认关闭，各跑 3 臂）：
   - 写满后不溢写、只在本地淘汰：崩 1 次。溢写不是必要条件。
   - 每个拷贝批次前后同步设备，并把设备上的地址表与页号读回与主机比对：崩 1 次。那一批启动前设备没有错误、地址表一致，错误在启动后同步时出现；这项检查让吞吐降约 3%。
@@ -262,11 +412,94 @@ E 每 NUMA 300 GiB store 加 master；R 每个 TP rank 150 GiB segment，单节�
 - **拷贝 kernel 的 block 数**：16 个 block 时吞吐与 64 个相同（不崩的臂 1,312–1,359 tok/s），崩溃 9 臂 1 次（64 个 block 时 10 臂 5 次，单侧 Fisher p ≈ 0.09），没有消除崩溃。
 - **换 MoE 后端**：MoE 从默认的 `flashinfer_trtllm` 换成 `flashinfer_cutlass`（其余同 64 个 block 的配置），第 1 臂就以同样的 Xid 13 CGA 崩在 GPU 0，所以出错的不是（或不只是）trtllm-gen 的 MoE kernel。
 - **4 个 rank 都跑读拷贝**（linker `broadcast: false`：每个 rank 自己从 L2 读，写回仍只由 TP0 做；64 个 block）：6 臂崩 3，三次都在 GPU 0，GPU 1–3 的读拷贝没有出过错；错误都先出现在 TP0 的写回路径上（`EGM offload failed`）。
-- **没做**：定位出错的 kernel；不跑 E、只在 TP0 上加同样的拷贝负载，看能否复现。
+- **写回换到 TP1**（调试开关，读仍由 TP0 读后广播；64 个 block）：6 臂全崩，12 个 Engine 崩 9 个；9 次 Xid 13 CGA 全在 GPU 1（TP1），GPU 0 一次没有，每次 TP1 先报 `CUDA error 719`。
+  每臂第一次崩在测量开始后 11–18 分钟，没有一臂跑完。崩溃跟着做写回的 rank 走，TP0 上的读、广播与其它 rank 0 特有的工作被排除；崩溃率比写回在 TP0 时高，原因没查。
+- **没做**：定位出错的 kernel；不跑 E、只在一张卡上加同样的写回拷贝负载，看能否复现。
+- **v2 上的复现**（又一对节点，v2 + 镜像 `f28309ee`，写回放在 TP1、C=64、64 个 block，按 kernel、copy engine × 2、kernel、copy engine × 2 交错 6 臂）：
+  6 臂都没崩，两节点 `dmesg` 全程没有新的 Xid，服务日志没有 `CUDA error 719`。v1 上同样配置 6 臂全崩、每臂 11–18 分钟内必崩，这次每臂测 20 分钟。
+  对照的 kernel 写回也没崩，所以 copy engine 写回是否修复了崩溃无法判断；换树（SGLang 1.0）与换镜像（sglang-kernel 0.4.11、flashinfer 0.7.4）哪个起作用没有分开。
+- **写回走 copy engine**（linker `"write_copy_engine": true`，每个写回批次一次 `cuMemcpyBatchAsync`，不占 SM）：吞吐 1,307.6–1,332.4 tok/s（平均 1,322.0；kernel 写回两臂 1,313.9 / 1,327.0），
+  ITL p50 22.6–22.8 ms（kernel 22.9），ITL p99 79.6–88.2 ms（kernel 83.6–92.9）。
+- **v2 写回在默认的 TP0、kernel**（C=64）：第 2 节「v2 的 C=64」3 臂、O5 一节的开 / 关对照 4 臂，都没崩，`dmesg` 全程没有新的 Xid。v2 上 C=64 的 E 合计 13 臂 0 次。
+
+## 部署与测试方法
+
+### 比较的两种后端
+
+sglang 侧两者走同一条路：关 HiCache、开 direct external linker、`--hicache-write-policy write_through`。
+GLM-5.2 的 DSA KV 在各 TP rank 上相同，两个 linker 都只让 rank 0 写（`offload_owner = not rank_replicated or tp_rank == 0`），读回时 rank 0 读、逐层广播给其余 rank（E 配 `"broadcast": true`，R 开 `--enable-linker-mla-dedup`）。
+
+| | E：本分支的 `egm` | R：Mooncake Store，上游 main `66fb940e` |
+|---|---|---|
+| linker | `--unified-cache-external-linker-backend dynamic`，`EGMDirectLinker`；配置 `"write_store"`（本节点 NUMA 0 的 store）、`"master"`、`"broadcast": true` | `--unified-cache-external-linker-backend mooncake`；`protocol` 为 `rdma`，每节点 4 个 RoCE VF；按层读取 4 层一组、2 组在途（本分支的 `load_layers_per_call` / `load_inflight`）|
+| L2 内存 | 每节点每 NUMA 一个 store 进程，持有 Grace 内存；每域一个 EGM master | 每个 TP rank 进程向 Mooncake 挂一个 segment（主机内存，`global_segment_size` 由 sglang 按 TP 均分）；一个 Mooncake master |
+| 数据怎么搬 | rank 0 的 GPU 发拷贝 kernel（`kv_peer_read`），经 NVLink / C2C 读写 Grace 内存 | 网卡经 RDMA 直接读写 rank 0 的显存，GPU 不发拷贝 kernel |
+| 写到哪 | 本节点 NUMA 0 的 store；不淘汰就放不下时，写到 master 选的有空闲的 store（溢写）；全都满了，在本节点 NUMA 0 按 LRU 淘汰 | master 在全部 segment 里随机放置（默认策略；sglang 没传 `preferred_segments`）|
+| 淘汰 | 只在写入方本地的 store 内，按页 LRU | master 全局：用量超过 90% 时每轮淘汰约 5% |
+| 查找与读 | 查找（问 master）不加 Pin；读前按 store `acquire`，整批加 Pin | 查找（`batch_exists_v2`）不发租约；读前 `batch_get_session_start`，master 发读租约 |
+| 每页对象 | 1 个（latent KV 与 indexer K 在一起）| 2 个（KV、indexer K 各一个）|
+| Engine 退出后 | KV 留在 store 进程里，新 Engine 能读回 | segment 是 Engine 进程的内存，随进程释放 |
+
+- **R 的显存注册**：节点没有 nvidia-peermem。sglang 的 Mooncake linker 把 GPU 上的 KV 池注册给 Mooncake（`register_buffer`，失败即报错），
+  Mooncake `66fb940e` 对显存在没有 peermem 时导出 dma-buf（`cuMemGetHandleForAddressRange`）再 `ibv_reg_dmabuf_mr`；运行中注册没有报错。
+  日志里每个 rank 16 MiB 的 `Registering local memory` 是 Mooncake client 的本地缓冲，不是 KV 池。
+- R 不是本目录脚本里的 `BACKEND=mooncake`：那是 Mooncake 的 nvlink transport 加独立的 EGM provider（脚本钉的 Mooncake `522b716e`），GB300 上只跑过开头所说的两节点 Qwen2 演示，性能对比没测。
+
+### 环境与负载
+
+- **硬件**：GB300 NVL72，每节点 4 GPU + 2 Grace（GPU 0/1 在 NUMA 0，GPU 2/3 在 NUMA 1），单卡 HBM 284,208 MiB（`nvidia-smi`），驱动 580.159.03；
+  计算网络每节点 4 个 RoCE VF，没有 nvidia-peermem。两节点的实验都在同一个 NVL72 域内（ClusterUUID 相同）。
+- **软件**：镜像 `lmsysorg/sglang:nightly-dev-cu13-20261103-797af717`（sglang-kernel 0.4.10、flashinfer 0.7.2、torch 2.14.1+cu130）；
+  sglang 为本分支 `0ae90de3a0`，Rust 扩展取自该镜像（崩溃排查另加过默认关闭的调试开关，见第 6 节）；
+  Mooncake 上游 main `66fb940e`（0.3.14），自编 master 与 Python store 扩展；`sglang_router` 0.3.2；
+  **v2**：镜像 `lmsysorg/sglang:nightly-dev-cu13-20261130-f28309ee`（sglang-kernel 0.4.11、flashinfer 0.7.4、torch 2.14.1+cu130），sglang 为本分支 rebase 到上游 main `80dc25fdc0`（SGLang 1.0）后的版本，
+  R 的 Mooncake 配置改经 `--unified-cache-external-linker-config` 传入，按层读取用 v2 默认（8 层一组、4 个线程）；镜像不带路由器，沿用上面的 `sglang_router` 0.3.2；[agentx-harness](https://github.com/SemiAnalysisAI/agentx-harness) 1.0.13。
+- **模型与服务**：`nvidia/GLM-5.2-NVFP4`（HF `53e0691e`），每节点一个 TP4 Engine；overlap 调度、CUDA Graph、chunked prefill 16384、page size 64、fp8 KV、上下文 262,144，
+  其余用默认（`--mem-fraction-static` 自动取 0.901）。每个 Engine 的 GPU KV 池约 3.15M token（E 3,148,736，R 3,162,432）。
+- **与 cookbook 的差别**（`GLM-5.2.mdx` 的 GB300 NVFP4 agentic 配方）：cookbook 的聚合 TP4 配方只有并发 1 一个点（MTP 4-1-5、HiCache 100 GB/rank、chunked prefill 8192、上下文 1M），
+  更高并发的都是 PD 分离；这里是两个聚合 TP4 Engine，并发 16–64。没开 MTP（linker 不覆盖 MTP 的 draft 层）；L2 用 E / R，没开 HiCache
+  （direct linker 不能与 `--enable-hierarchical-cache` 同开）；router 用 `sglang_router`，不是 Dynamo。
+- **L2 容量**：E 每节点 2 × 300 GiB store，全域 1200 GiB；R 每个 TP rank 150 GiB segment，全域 8 × 150 = 1200 GiB。写满实验另见第 4 节。
+- **负载**：agentx-harness 回放真实的 Claude Code 会话（`semianalysis_cc_traces_weka_062126_256k`，393 条会话，单个请求不超过 256K token），
+  多轮、闭环、保留轮间的思考时间；两个 Engine 前面一个 router；先 warmup，再测 900 s。
+
+  ```bash
+  agentx profile --url http://<router> --endpoint-type chat --model <served-model-name> \
+    --tokenizer <GLM-5.2-NVFP4 路径> --public-dataset semianalysis_cc_traces_weka_062126_256k \
+    --concurrency <C> --benchmark-duration 900 --max-context-length 262144 \
+    --use-server-token-count --random-seed 20261108
+  ```
+
+### 指标与术语
+
+| 指标 / 术语 | 含义 |
+|---|---|
+| 臂、作业 | 一臂 = 一次完整的测量：起服务（L2 清空）、warmup、回放 900 s（第 4 节的 1 h 运行另注）。一个作业 = 同一对节点上连续跑的一串臂，E、R 的臂交错排（如 E R R E E R）；不同作业在不同节点对上，数值只在作业内比 |
+| 范围重叠 / 不重叠 | E 各臂与 R 各臂的数值范围（最小–最大）有没有交叉。不重叠 = E 每一臂都好于（或都差于）R 每一臂；重叠 = 均值之差落在同一后端的臂间波动之内，单凭这个作业定不了方向。臂数少时这只是粗判据：E、R 没有真实差别、各臂可互换时，E 三臂全部高于（或全部低于）R 三臂的概率各是 1/20 |
+| C | 同时回放的会话数（两个 Engine 合计）。C 越高，HBM 放不下的前缀越多，要从 L2 读回的比例越高（`least_requests` 路由下 C=16 / 32 / 64 时约占 prompt 的 8% / 20% / 65%）|
+| out tok/s | 测量阶段两个 Engine 合计的输出吞吐；E ÷ R 为两者之比 |
+| L2 写满 | L2 全域容量缩到 160 GiB，让测量中持续淘汰（E、R 的容量分法见第 4 节）；其余场景全域 1200 GiB，不写满 |
+| 命中 | `cached_tokens ÷ prompt_tokens`；按来源分 GPU 与 L2（sglang `/metrics` 的 device / host）|
+| 迁移轮、迁移率 | 迁移轮 = 同一会话的上一轮在另一个 Engine 上的轮次：它的前缀不在本 Engine 的 GPU 上，只能从 L2 读回或重算，跨 Engine 共享 L2 主要服务的就是这类请求。迁移率 = 迁移轮占全部请求的比例 |
+| 排队 | 请求进入 Engine 的等待队列到第一次被调度的时间（sglang 请求日志的 `queue_time`）|
+| 排队占 TTFT | pooled = Σ排队 ÷ ΣTTFT（由少数长等待主导）；median = 逐请求「排队 ÷ TTFT」的中位数 |
+| prefill | 请求第一次被调度到 prefill 完成的时间，含从 L2 读回、不含排队（sglang 请求日志的 `prefill_latency`）|
+| forward 等 L2 读完 | 要读 L2 的批次里，前向计算因读还没完成而阻塞的时间，按批次计（sglang 的 `linker_forward_wait_seconds`，不含读完后的逐层广播）|
+| 写回 | 新算出的前缀 KV 从 GPU 写进 L2（写透）。E 默认由 TP0 的 GPU 发拷贝 kernel，可改走 copy engine（GPU 上的 DMA 拷贝，不占 SM）；R 由网卡读显存。写回耗时 = 从进入写回队列到提交（`linker_offload_duration_seconds`）|
+| 恢复开销 | 同一请求的前缀要从 L2 读回时的 TTFT，减去前缀还在 GPU 上时的 TTFT（第 5 节的 l2 − l1）|
+| 尾部 logprob 偏差 | teacher-forced 算最后 8 个 token 的 logprob，与首次计算之差的最大值（第 1 节）|
+| 页 | KV 的分配单位，64 个 token；L2 按页存取与淘汰 |
+| store、segment、master | E：每节点每个 NUMA 一个 store 进程持有 Grace 内存，一个 master 记录哪页在哪个 store。R：每个 TP rank 向 Mooncake 挂一块主机内存（segment），Mooncake master 负责放置与淘汰 |
+| Pin、租约 | 读之前锁住要读的页，期限内不被淘汰。E 由 store 加 Pin（v2 在查找时就加，约 10 s）；R 由 master 发读租约 |
+| 固定发送时刻回放、晚于时刻表 | 各臂按同一张时刻表（某一臂闭环运行时各请求的发送时刻，相对第一个请求）发送：早于时刻表的请求在客户端扣住，依赖的上一轮或子 agent 还没完成的请求只能晚发。晚于时刻表 = 实际发送 − 时刻表里的时刻（第 3 节第三个 C=32 作业）|
+| 写回后前缀刷新 | 可选 `touch_prefix`：每条写回链提交后，让持有这条前缀页的 store 把这些页移到 LRU 最新的一端（尾部先、头部最后，不加 Pin），使常被 GPU 直接命中、很久没碰 store 副本的前缀头不先被淘汰（第 4 节）|
+| 溢写 | E 的本地 store 不淘汰就放不下时，写到 master 选的有空闲的别的 store。v1 默认每个 Engine 只写本节点 NUMA 0 的 store，NUMA 1 的 store 只接收溢写（「溢写区」），写满后不再淘汰 |
+| 路由 | `sglang_router` 的 `cache_aware`（前缀亲和）、`random`；`least_requests` = `power_of_two` 加 `SGLANG_ROUTER_P2C_LOAD_METRIC=least_requests`（按 router 在途请求数）；`p2c_tokens` = 同上取 `tokens`（按 Engine 上报的已用 KV 与排队 token）|
 
 ## E 的潜在优化点
 
-每项先写 GB300 上观察到的现象（实测或源码），再写候选改法。**都还没实现，也没有数据。**
+每项先写 GB300 上观察到的现象（实测或源码），再写候选改法。下面的现象与候选针对 v1。
+v2 做了其中两项的简化版：O1 只在本节点的 store 之间轮换（不涉及 master）；O3 改为按批从前缀尾部淘汰，另有可选的写回后前缀刷新（默认关）。结果见第 4 节的两段「v2」；其余没做，也没有数据。O5 是 v2 上新加的一项，已做，C=32、C=64 都测不出效果，默认关。
 
 ### O1 全域淘汰：让溢写区也参与轮换
 
@@ -293,11 +526,13 @@ E 每 NUMA 300 GiB store 加 master；R 每个 TP rank 150 GiB segment，单节�
 - **现象**：store 按页 LRU，不看页属于哪条前缀；查找只认从头连续命中的页，中间缺一页，后面的页都用不上（源码）。
   第 4 节每个 NUMA 0 每臂淘汰 13.1–17.2 万页，写入时本 store 已有的只有 0.3–1.6 万页。
 - **候选**：从前缀尾部淘汰，或整条前缀一起淘汰。
+- **v2 已做的简化版**：store 按批淘汰（同一次写入的页从前缀尾部先淘汰，默认）；可选的写回后前缀刷新（`touch_prefix`，默认关），每条写回链提交后把整条前缀在 store 的 LRU 里刷新，头部最后刷新。
+- **相关实测**：写满（160 GiB、`random`、C=32，各 2 臂）下打开刷新，未命中比不开低 1.5–2.6 个百分点、比 R 低约 1.9 个百分点，吞吐比不开高 7%、比 R 高 2%（范围重叠；第 4 节）。不写满时的开销没测。
 - **没有数据**：按页 LRU 实际切掉了多少前缀头、留下多少查不到的尾页。
 
 ### O4 分散 TP0 上的拷贝负载
 
-- **现象**：DSA 下 E 的读写都由 TP0 的 GPU 发拷贝 kernel；R 由网卡搬运，GPU 不发拷贝 kernel。E 在 C=64 的 5 次崩溃全在 TP0（第 6 节）。
+- **现象**：DSA 下 E 的读写都由 TP0 的 GPU 发拷贝 kernel；R 由网卡搬运，GPU 不发拷贝 kernel。E 在 C=64 的崩溃默认配置下全在 TP0，写回换到 TP1 后跟到 TP1（第 6 节）。
 - **候选**：
   - a. 调低拷贝 kernel 的 `num_blocks`（linker 配置，默认 64，读写共用一个 `KvPeerReader`；不改代码）。
   - b. 写回改走 copy engine，不占 SM。
@@ -306,18 +541,68 @@ E 每 NUMA 300 GiB store 加 master；R 每个 TP rank 150 GiB segment，单节�
   4 个 rank 各读全部层（不广播，C=64）时吞吐比广播低 6–8%（1,238–1,252 tok/s），ITL p99 112–141 ms（广播约 75 ms）；默认 `mem_fraction_static`（0.901）下，TP1–3 第一次走读路径时出现过 OOM（服务开始后剩余显存 0.06–0.13 GiB）。
 - **没有数据**：b、c 没做。
 
-### 不是 E 的优化，但影响对比的配置差别
+### O5 对齐 R 的 load 细节
 
-- R 用的是 Mooncake 默认放置（全域随机），sglang 没传 `preferred_segments`；本地优先的 R 没测。
-- R 只测了「segment 由 Engine 进程提供」的部署；由独立进程提供 segment 的 R 在 GB300 上没测。
+- **现象**（v2 源码对比）：R 的 linker 在页号就绪后、forward 就绪前算好位置、建好读取范围，forward 就绪后才开读租约、发读；第一次 load / 写回前冻结 GC；
+  读到租约过期（-707 / -600）时续租重试，最多 4 次。E 原先在 forward 就绪后才加 Pin、建读计划，不冻结 GC，Pin 不续期。
+- **改法**（已做；默认关，可在 linker 配置里分别打开：`overlap_load_prep`、`freeze_gc`、`lease_renewals`）：E 在页号就绪后加 Pin、建读计划，forward 就绪后发拷贝；
+  第一次 load / 写回前冻结 GC；读的过程中 Pin 剩余租期不足四分之一时续租（store 加 `renew`），最多 4 次。
+- **相关实测**：三项全开、全关时读回都正确（尾部 logprob 与从零重算同一量级）。C=32（第 3 节第二个作业，三项开）：
+  - 准备（加 Pin、建计划、发拷贝）中位数 3.1–3.4 ms、p90 6.7–7.3 ms，改动前 3.0–3.8 / 6.6–8.1 ms；44–59% 的读在建完计划时 forward 已经在等，只有其余的读把准备藏到了 forward 后面；
+  - sglang 服务预热后本来就冻结 GC，E 的 linker 冻结开、关没有可测差别；
+  - 续租 0 次；
+  - TTFT p90 的差距没有因此变小。
 
-## 没测 / 已知限制
+  C=64（又一对节点，只跑 E，三项开 / 关 / 关 / 开交错 4 臂；E store 300 / 300 GiB，`least_requests`）：
 
-- 除第 3 节的一组 Engine 摘除用了四节点外，都在两个节点（两个 TP4 Engine）上跑；更大规模没测。
-- 写满只测了全域 160 GiB、`random` 路由、C=32；更大容量、`cache_aware` 路由下的写满没测。最长运行 1 h。
-- C=64 的 E / R 对比只计没崩的 E 臂；R 在 C=64 共 11 臂（含输出固定 256 的 4 臂）没有崩。
-- E 只能在一个 NVL72 域内用：linker 启动时比对 ClusterUUID，拒绝别的域的 store。R 走 RDMA，没有这个限制。跨域在 GB300 上没测。
-- HiCache 在 GB300 上没测；PD 分离、MTP 没测（linker 不覆盖 MTP 的 draft 层）。
-- 只测了 GLM-5.2-NVFP4（MLA / DSA，每 token 的 KV 小）；每 token KV 大的模型没测。
-- 读失败的兜底是撤回请求、整段重算，代价可以很大（写满时一个 233K token 的请求从零算）；正在分块 prefill 的请求不重排、以 503 结束（第 4 节）。
-- E 的 store 用 HOST_NUMA 内存（`cuMemCreate`），申请多次失败：该 NUMA 空闲 163–195 GiB、页缓存 250 GiB 以上时，150–300 GiB 的申请报 `CUDA_ERROR_OUT_OF_MEMORY`，重试或缩小容量后起来；原因没查。
+  | 臂（顺序）| 三项 | out tok/s | TTFT p50 / p90 ms | forward 等 L2 读完，每批均值 ms（两个 Engine）| 建好读计划时 forward 已在等 |
+  |---|---|---|---|---|---|
+  | 1 | 开 | 1,358.1 | 901 / 16,667 | 4.4 / 4.8 | 74–76% |
+  | 2 | 关 | 1,341.1 | 915 / 20,461 | 4.2 / 4.7 | —（不重叠）|
+  | 3 | 关 | 1,374.2 | 1,692 / 13,443 | 5.4 / 4.6 | —（不重叠）|
+  | 4 | 开 | 1,383.3 | 628 / 16,597 | 3.7 / 4.4 | 70–72% |
+
+  - 开 / 关两臂的吞吐均值 1,370.7 / 1,357.7 tok/s（差 1%）；单次读 L2 的总时长中位数 37–44 ms、p90 81–95 ms，开关一样；续租 0 次。
+  - TTFT 尾部是排队：TTFT 最高的 10% 请求平均排队 18–27 s，prefill 只有 0.5–0.7 s；forward 等待每批是毫秒级。
+
+## 完整指标表
+
+「结论速览」里关键指标的完整版，含 v1 的对应值与只在 v1 上测过的场景。
+吞吐一栏正数 = E 更高；延迟一栏负数 = E 更低。范围是多臂（多次运行）的最小–最大，`a / b` 是逐臂的值；E / R 同一作业、同一对节点交错跑。
+没标版本的行是 v2，括号里是 v1 的对应值（v1 与 v2 在不同节点上，数值不直接比）。
+
+| 类别 | 场景 | E | R | E 相对 R | 出处 |
+|---|---|---|---|---|---|
+| **吞吐**（out tok/s，两 Engine 合计）| C=32，`least_requests`，L2 读回约占 prompt 20% | 981.3–998.0；976.5–1,002.3 | 993.0–1,002.9；988.7–1,000.5 | 持平（−1%；−0.5%；v1 +2%）| §3 |
+| | C=64，`least_requests`，约 65% | 1,367.4–1,402.5 | 1,358.2–1,381.9 | 持平（+1%；v1 **+7–10%**）| §2 |
+| | L2 写满（全域 160 GiB，`random`，C=32），E 每节点两个 store 轮流写入与淘汰 | 795.0 / 831.1 | 824.2 / 809.0 | 持平（−0.4%）| §4 |
+| | L2 写满，E 每节点一个 store | 843.4 / 783.2 | 824.2 / 809.0 | 持平（−0.4%）| §4 |
+| | L2 写满，E 两个 store 加写回后前缀刷新（可选，默认关；另一作业）| 818.0 / 862.7 | 829.2 / 813.5 | +2%（重叠；比同作业不刷新的 E 高 7%，不重叠）| §4 |
+| **延迟** | C=64，迁移轮 prefill p50 | 198–224 ms | 237–252 ms | **−13%**（范围不重叠）| §2 |
+| | C=64，ITL p50 | 22.0–22.2 ms | 22.9–23.1 ms | **−4%**（范围不重叠；v1 −12–15%）| §2 |
+| | C=64，TTFT p50 | 698–1,390 ms | 1,112–1,348 ms | −17%（范围重叠）| §2 |
+| | C=64，迁移轮 TTFT p50 | 416–668 ms | 646–840 ms | −19%（范围重叠）| §2 |
+| | C=32，迁移轮 TTFT p50 | 289–334；285–317 ms | 291–337；323–366 ms | −2%；−13%（v1 **−30%**）| §3 |
+| | C=32，迁移轮 prefill p50 | 197–229；185–217 ms | 204–224；220–251 ms | −3%；−15%（v1 −34%）| §3 |
+| | C=32，全部请求 TTFT p50 | 223–246；211–232 ms | 225–227；229–235 ms | +2%；−3%（v1 −13%）| §3 |
+| | C=32，全部请求 TTFT p90 | 1,376–1,567；1,534–1,831 ms | 1,232–1,269；1,339–1,617 ms | **+18%**（范围不重叠）；+12%（范围重叠）（v1 −6%）| §3 |
+| | C=32，按同一张发送时刻表回放：全部请求 TTFT p90 / 排队超过 0.3 s 的请求 | 1,359–1,392 ms / 64–79 | 1,251–1,601 ms / 65–95 | −2%（范围重叠）| §3 |
+| | C=32，forward 等 L2 读完（每个读 L2 的批次，均值）| 1.5–2.0 ms | 12.2–22.5 ms | **−84% ~ −94%**（R 是 E 的 6–16 倍）| §3 |
+| **单请求从 L2 恢复**（单节点、无其它负载，前缀 128K–512K）| 恢复开销（从 L2 读回与 GPU 命中的 TTFT 之差）| 0.12–0.39 s | 0.26–0.48 s | **−19% ~ −53%**（R 是 E 的 1.24–2.15 倍；v1 1.8–2.0 倍）| §5 |
+| | 从 L2 恢复时的 TTFT | 3.12–8.17 s | 3.19–8.25 s | −1% ~ −2% | §5 |
+| | 对照：R 改走 NVLink + EGM（Mooncake `protocol: nvlink`）的恢复开销 | — | 0.35–0.64 s（同节点走 RDMA 0.27–0.49 s）| 比走 RDMA 多 29–42% | §5 |
+| **正确性** | 尾部 logprob 对首次计算的最大偏差（从零重算 0.13–0.28）| 0.11–0.27 | 0.13–0.21 | 同一量级 | §1 |
+| **稳定性** | C=64 崩溃，写回在默认的 TP0（含 O5 开 / 关对照 4 臂）| 0 / 7 臂 | 0 / 3 臂 | 相同（v1 默认配置：E 6 / 23 臂，R 0 / 11 臂）| §6 |
+| | C=64 崩溃，写回放在 TP1（v1 最易崩的配置）| kernel 写回 0 / 2 臂，copy engine 写回 0 / 4 臂 | — | v1 同配置 6 / 6 臂 | §6 |
+| | C=64 写回走 copy engine 的代价 | 1,322.0 tok/s，ITL p50 22.6–22.8 ms | — | 与 kernel 写回相同（1,320.5 tok/s，22.9 ms）| §6 |
+| | C=32 崩溃 | 0 / 11 臂 | 0 / 7 臂 | 相同 | §3、§4 |
+| **部署** | L2 容量效率（DSA 的 KV 各 TP rank 相同）| 只存 1 份 | 只存 1 份 | 相同 | §1 |
+| | Engine 退出后 L2 里的 KV | 保留（store 是独立进程）| 随 Engine 进程释放 | E 更好 | 部署 |
+| | 跨 NVL72 域 | 不支持 | 支持（GB300 上没测）| E 更差 | 限制 |
+| **只在 v1 上测过** | C=16，L2 读回约占 prompt 8% | 579.5 | 601.5 | −4%（各 1 臂，E 为首臂）| §2 |
+| | C=32，四种路由 | 942.5–1,033.2 | 936.3–1,027.9 | 持平（+0–3%）| §3 |
+| | C=64，输出固定 256 token：吞吐 / prefill 均值 | 621.9 / 629.3 tok/s；1.44 / 1.49 s | 586.0 / 589.1 tok/s；2.10 / 2.11 s | +6.5% / −30% | §2 |
+| | 4 节点、`cache_aware`、C=64，中途摘除一个 Engine | 1,734.0 / 1,978.5 | 1,775.4 / 1,917.4 | 持平（+0.5%）| §3 |
+| | L2 写满，E 第二个 store 只作溢写区（v1 默认；20 min / 1 h）| 589.3 / 764.2 | 744.0 / 790.9 | **−21%** / −3%（v2 已改成轮流写入，见上）| §4 |
+
+**读表**：`a；b` 是 C=32 两个作业的值（不同节点对，各自 E、R 交错；第二个作业的 E 带 O5 的三项 load 改动）。臂、重叠、迁移轮、写满等术语见[「指标与术语」](#指标与术语)，v1 / v2 见本文开头。
