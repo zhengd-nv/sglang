@@ -63,6 +63,7 @@ class _Member:
         "capacity",
         "free",
         "objects",
+        "evicted",
         "seen",
         "keys",
     )
@@ -77,7 +78,7 @@ class _Member:
             numa,
         )
         self.cluster_uuid, self.epoch, self.capacity = cluster_uuid, epoch, capacity
-        self.free, self.objects, self.seen = capacity, 0, now
+        self.free, self.objects, self.evicted, self.seen = capacity, 0, 0, now
         self.keys = set()
 
     def describe(self, state):
@@ -90,6 +91,7 @@ class _Member:
             capacity=self.capacity,
             free=self.free,
             objects=self.objects,
+            evicted=self.evicted,
             state=state,
         )
 
@@ -153,6 +155,8 @@ class Directory:
                     int(status["free"]),
                     int(status["objects"]),
                 )
+                if "evicted" in status:
+                    member.evicted = int(status["evicted"])
             self.stats["reports"] += 1
             self.stats["report_keys"] += len(add) + len(delete)
 

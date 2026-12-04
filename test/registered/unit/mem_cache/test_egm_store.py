@@ -361,6 +361,156 @@ class TestPrefixTouch(unittest.TestCase):
         self.assertEqual(a.touched, [["k0", "k2"]])
         self.assertEqual(b.touched, [["k1"]])
 
+    def test_touch_gate_evict_skips_non_evicting_stores_and_parallelizes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        a, b, c = _TouchClient("a"), _TouchClient("b"), _TouchClient("c")
+        a.evicting = False
+        b.evicting = True
+        c.evicting = False
+        linker = _linker(["a"], clients=[a, b, c])
+        linker.stats = Counter()
+        linker.touch_gate = "evict"
+        linker.parallel_touch = True
+        linker._fanout_pool = ThreadPoolExecutor(max_workers=4)
+        linker._store_evicting = {"c": True}
+        linker._store_usage = {}
+        linker._routes = OrderedDict(k1="b", k2="c")
+        linker._offloaded = OrderedDict(k0="a")
+        try:
+            linker._touch_stored(["k0", "k1", "k2"])
+        finally:
+            linker._fanout_pool.shutdown(wait=True)
+        self.assertEqual(a.touched, [])
+        self.assertEqual(b.touched, [["k1"]])
+        self.assertEqual(c.touched, [["k2"]])
+        audit = next(f for op, f in linker.audits if op == "touch")
+        self.assertEqual(audit["stores"], 2)
+        self.assertEqual(audit["skipped_stores"], 1)
+
+    def test_touch_gate_usage_threshold(self):
+        a, b = _TouchClient("a"), _TouchClient("b")
+        linker = _linker(["a"], clients=[a, b])
+        linker.stats = Counter()
+        linker.touch_gate = 0.85
+        linker._store_evicting = {}
+        linker._store_usage = {"a": 0.50, "b": 0.90}
+        linker._routes = OrderedDict(k1="b")
+        linker._offloaded = OrderedDict(k0="a")
+        linker._touch_stored(["k0", "k1"])
+        self.assertEqual(a.touched, [])
+        self.assertEqual(b.touched, [["k1"]])
+
+
+class _TrackingClient:
+    def __init__(self, store_id, fail=False, delay_s=0.0, offset_base=100):
+        self.store_id, self.fail, self.delay_s = store_id, fail, delay_s
+        self.offset_base = offset_base
+        self.acquired = []
+        self.released = []
+        self._seq = 0
+
+    def acquire(self, keys, ttl_ms=None):
+        if self.delay_s:
+            time.sleep(self.delay_s)
+        self.acquired.append(list(keys))
+        if self.fail:
+            return None
+        self._seq += 1
+        token = f"{self.store_id}-{self._seq}"
+        offsets = [self.offset_base + i * 64 for i in range(len(keys))]
+        ttl = 10.0 if ttl_ms is None else ttl_ms / 1e3
+        return token, offsets, time.monotonic() + ttl
+
+    def release(self, token):
+        self.released.append(token)
+
+
+class TestParallelAcquireAndLeaseReuse(unittest.TestCase):
+    def test_parallel_acquire_all_releases_siblings_on_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        a = _TrackingClient("a")
+        b = _TrackingClient("b", fail=True)
+        c = _TrackingClient("c")
+        linker = _linker(["a"], clients=[a, b, c])
+        linker.parallel_acquire = True
+        linker._fanout_pool = ThreadPoolExecutor(max_workers=4)
+        linker._routes = {"k0": "a", "k1": "b", "k2": "c"}
+        try:
+            with self.assertRaisesRegex(RuntimeError, "evicted before load"):
+                linker._acquire_all(["k0", "k1", "k2"])
+        finally:
+            linker._fanout_pool.shutdown(wait=True)
+        self.assertEqual(a.released, ["a-1"])
+        self.assertEqual(c.released, ["c-1"])
+
+    def test_reuse_lookup_lease_skips_second_acquire_and_releases_after_load(self):
+        import threading
+
+        a = _TrackingClient("a", offset_base=1024)
+        b = _TrackingClient("b", offset_base=2048)
+        calls = []
+        linker, _ = _load_linker(calls, overlap=False)
+        linker.stores = _FakeStores([a, b])
+        linker.reuse_lookup_lease = True
+        linker._lookup_leases_lock = threading.Lock()
+        linker._lookup_leases = {}
+        linker._release_quietly = lambda client, token: (
+            client.release(token) if hasattr(client, "release") else calls.append("release")
+        )
+        linker._routes = {"p0": "a", "p1": "b"}
+
+        got = linker._lease_prefix("r1", ["p0", "p1"], ["a", "b"])
+        self.assertEqual(got, ["a", "b"])
+        self.assertEqual(len(a.acquired), 1)
+        self.assertEqual(len(b.acquired), 1)
+
+        pending = {"r1": {PoolName.KV: SimpleNamespace(keys=["p0", "p1"])}}
+        linker._load_batch(0, pending, _Ready(calls), time.perf_counter())
+        # _acquire_all ("pin") was skipped, and both lookup leases were released on finish.
+        self.assertNotIn("pin", calls)
+        self.assertEqual(a.released, ["a-1"])
+        self.assertEqual(b.released, ["b-1"])
+        load = next(f for op, f in linker.audits if op == "load")
+        self.assertTrue(load["reused_lease"])
+
+    def test_reuse_lookup_lease_falls_back_when_expired_and_cancel_releases(self):
+        import threading
+
+        a = _TrackingClient("a")
+        calls = []
+        linker, _ = _load_linker(calls, overlap=False)
+        linker.stores = _FakeStores([a])
+        linker.reuse_lookup_lease = True
+        linker.lease_ttl_ms = 500  # < 1.0s safety margin -> forces fallback
+        linker._lookup_leases_lock = threading.Lock()
+        linker._lookup_leases = {}
+        linker._release_quietly = lambda client, token: (
+            client.release(token) if hasattr(client, "release") else calls.append("release")
+        )
+        linker.pending_loads = {"r2": "dummy"}
+
+        linker._lease_prefix("r1", ["p0"], ["a"])
+        pending = {"r1": {PoolName.KV: SimpleNamespace(keys=["p0"])}}
+        linker._load_batch(0, pending, _Ready(calls), time.perf_counter())
+        self.assertIn("pin", calls)
+        self.assertEqual(a.released, ["a-1"])
+        load = next(f for op, f in linker.audits if op == "load")
+        self.assertFalse(load["reused_lease"])
+
+        linker.lease_ttl_ms = 10000
+        linker._lease_prefix("r2", ["p0"], ["a"])
+        self.assertTrue(linker.cancel_queued_load("r2"))
+        self.assertEqual(a.released, ["a-1", "a-2"])
+
+    def test_store_status_tracks_evicted_count(self):
+        store = _store(1)
+        _write(store, ["k0"])
+        self.assertEqual(store.status()["evicted"], 0)
+        _write(store, ["k1"])
+        self.assertEqual(store.status()["evicted"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

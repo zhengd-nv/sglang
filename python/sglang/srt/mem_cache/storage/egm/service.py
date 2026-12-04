@@ -310,7 +310,11 @@ class SlotStore:
         with self.lock:
             free = self.capacity - self.cursor
             free += sum(size * len(slots) for size, slots in self.free.items())
-            return dict(free=free, objects=len(self.objects))
+            return dict(
+                free=free,
+                objects=len(self.objects),
+                evicted=self.stats["evicted"],
+            )
 
     def snapshot(self):
         with self.lock:
@@ -399,7 +403,12 @@ class _Handler(socketserver.StreamRequestHandler):
                             evict=req.get("evict", True),
                         )
                         writes.add(token)
-                        value = dict(token=token, offsets=offsets, ttl_ms=ttl_ms)
+                        value = dict(
+                            token=token,
+                            offsets=offsets,
+                            ttl_ms=ttl_ms,
+                            evicted=store.stats["evicted"],
+                        )
                     elif op == "commit":
                         writes.discard(req["token"])
                         store.commit(req["token"])
@@ -509,6 +518,7 @@ class StoreClient:
     ):
         self.address, self.device, self.secret = address, device, secret
         self.reader, self.region, self.lease_id = reader, None, None
+        self.evicting = False
         self._kind, self._target = parse_address(address)
         self._local = threading.local()
         self.descriptor = None
@@ -662,6 +672,8 @@ class StoreClient:
             evict=evict,
             **({} if ttl_ms is None else {"ttl_ms": ttl_ms}),
         )
+        if got.get("evicted"):
+            self.evicting = True
         return got["token"], got["offsets"], sent + got["ttl_ms"] / 1e3
 
     def commit(self, token):

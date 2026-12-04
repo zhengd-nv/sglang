@@ -290,6 +290,10 @@ class _UncertainCopy(RuntimeError):
     """kv_peer_read could not tell whether a failed copy stopped writing."""
 
 
+class _LeaseMiss(Exception):
+    """Internal signal to fall back from cached lookup leases to _acquire_all."""
+
+
 def _close_quietly(client):
     try:
         client.close()
@@ -329,6 +333,10 @@ class EGMDirectLinker(UnifiedCacheLinker):
             "freeze_gc",
             "lease_renewals",
             "touch_prefix",
+            "touch_gate",
+            "parallel_acquire",
+            "parallel_touch",
+            "reuse_lookup_lease",
         }
         if set(config) - allowed:
             raise ValueError(
@@ -404,13 +412,25 @@ class EGMDirectLinker(UnifiedCacheLinker):
             and self.offload_owner
             and not self.read_only
         )
+        # Gate prefix touches: "always" (default), "evict" (only stores that have evicted),
+        # or a usage ratio in (0, 1] (e.g. 0.85).
+        self.touch_gate = config.get("touch_gate", "always")
         # key -> store an offload wrote it to or found it in; read by touch_prefix only.
         self._offloaded = OrderedDict()
+        self._store_evicting = {}
+        self._store_usage = {}
         # Debug switches: evict the local store instead of spilling through the master,
         # and have the reader check every batch (slow, see KvPeerReader.debug_check).
         self.no_spill = bool(config.get("no_spill", False))
         self.debug_sync = bool(config.get("debug_sync", False))
         self.lease_ttl_ms = config.get("lease_ttl_ms")
+        # Parallelize multi-store acquire / touch RPCs via _fanout_pool (opt-in).
+        self.parallel_acquire = bool(config.get("parallel_acquire", False))
+        self.parallel_touch = bool(config.get("parallel_touch", self.parallel_acquire))
+        # Cache lookup leases per rid and reuse them in _load_batch instead of re-acquiring (opt-in).
+        self.reuse_lookup_lease = bool(config.get("reuse_lookup_lease", False))
+        self._lookup_leases_lock = threading.Lock()
+        self._lookup_leases = {}
         # Like the Mooncake linker: build each load (rows, pins, read plan) once the page
         # indices exist, wait for the forward only before submitting the copy.
         self.overlap_load_prep = bool(config.get("overlap_load_prep", False))
@@ -536,6 +556,10 @@ class EGMDirectLinker(UnifiedCacheLinker):
             write_stores=self.write_ids,
             pin_on_lookup=self.pin_on_lookup,
             touch_prefix=self.wants_prefix_touch,
+            touch_gate=self.touch_gate,
+            parallel_acquire=self.parallel_acquire,
+            parallel_touch=self.parallel_touch,
+            reuse_lookup_lease=self.reuse_lookup_lease,
             master=config.get("master"),
             cluster_uuid=self.domain,
             connect_import_ms=round(connect_import_ms, 3),
@@ -621,7 +645,13 @@ class EGMDirectLinker(UnifiedCacheLinker):
             self._audit("members_failed", error=str(error))
             return
         for member in members:
-            current = self.stores.get(member["store_id"])
+            sid = member["store_id"]
+            if member.get("evicted"):
+                self._store_evicting[sid] = True
+            cap = member.get("capacity") or 0
+            if cap > 0 and "free" in member:
+                self._store_usage[sid] = max(0.0, 1.0 - member["free"] / cap)
+            current = self.stores.get(sid)
             if current is not None and current.epoch == member["epoch"]:
                 continue
             address = self._addresses.get(member["store_id"], member["address"])
@@ -685,19 +715,60 @@ class EGMDirectLinker(UnifiedCacheLinker):
         """False on a rank that only receives loads through the broadcast."""
         return self.broadcaster is None or self.broadcaster.is_src
 
+    def _release_cached_leases(self, entries):
+        for store_id, _, token, _, _ in entries:
+            client = self.stores.hold(store_id)
+            if client is None:
+                continue
+            try:
+                self._release_quietly(client, token)
+            finally:
+                self.stores.unhold(client)
+
+    def _pop_lookup_lease(self, rid):
+        lock = getattr(self, "_lookup_leases_lock", None)
+        leases = getattr(self, "_lookup_leases", None)
+        if lock is None or leases is None:
+            return None
+        with lock:
+            return leases.pop(rid, None)
+
+    def _store_lookup_lease(self, rid, entries):
+        lock = getattr(self, "_lookup_leases_lock", None)
+        leases = getattr(self, "_lookup_leases", None)
+        if lock is None or leases is None:
+            return
+        now = time.monotonic()
+        with lock:
+            old = leases.pop(rid, None)
+            if entries:
+                leases[rid] = entries
+            if len(leases) > 64:
+                stale = [
+                    k
+                    for k, v in leases.items()
+                    if all(item[4] <= now for item in v)
+                ]
+                for k in stale:
+                    leases.pop(k, None)
+        if old:
+            self._release_cached_leases(old)
+
     def _lease_prefix(self, rid, keys, holders):
         """Lease the found pages so they survive until the load pins them; returns the leased prefix."""
         by_store = OrderedDict()
         for i, store_id in enumerate(holders):
             by_store.setdefault(store_id, []).append(i)
-        end = len(holders)
-        for store_id, pos in by_store.items():
+        items = list(by_store.items())
+
+        def acquire_one(item):
+            store_id, pos = item
             client = self.stores.hold(store_id)
             if client is None:
-                end = min(end, pos[0])
-                continue
+                return store_id, pos, None
+            store_keys = [keys[i] for i in pos]
             try:
-                lease = client.acquire([keys[i] for i in pos], self.lease_ttl_ms)
+                lease = client.acquire(store_keys, self.lease_ttl_ms)
             except (ConnectionError, RuntimeError) as error:
                 self._audit(
                     "lookup_lease_failed", rid=rid, store=store_id, error=str(error)
@@ -705,10 +776,31 @@ class EGMDirectLinker(UnifiedCacheLinker):
                 lease = None
             finally:
                 self.stores.unhold(client)
-            if (
-                lease is None
-            ):  # A page was evicted since the locate: a miss from there on.
+            return store_id, pos, (store_keys, lease) if lease is not None else None
+
+        pool = getattr(self, "_fanout_pool", None)
+        if getattr(self, "parallel_acquire", False) and len(items) > 1 and pool is not None:
+            results = list(pool.map(acquire_one, items))
+        else:
+            results = [acquire_one(item) for item in items]
+
+        end = len(holders)
+        acquired = []
+        for store_id, pos, got in results:
+            if got is None:
+                # A page was evicted since the locate: a miss from there on.
                 end = min(end, pos[0])
+            else:
+                store_keys, (token, offsets, deadline) = got
+                acquired.append((store_id, store_keys, token, offsets, deadline))
+
+        if getattr(self, "reuse_lookup_lease", False):
+            if end > 0 and acquired:
+                self._store_lookup_lease(rid, acquired)
+            else:
+                self._store_lookup_lease(rid, None)
+                if acquired:
+                    self._release_cached_leases(acquired)
         return holders[:end]
 
     def _locate(self, rid, keys):
@@ -833,6 +925,10 @@ class EGMDirectLinker(UnifiedCacheLinker):
         )
 
     def cancel_queued_load(self, rid):
+        if getattr(self, "reuse_lookup_lease", False):
+            cached = self._pop_lookup_lease(rid)
+            if cached:
+                self._release_cached_leases(cached)
         return self.pending_loads.pop(rid, None) is not None
 
     def freeze_gc_once(self):
@@ -958,7 +1054,14 @@ class EGMDirectLinker(UnifiedCacheLinker):
         t1 = time.perf_counter()
         pinned_at = time.monotonic()
         # [(client, page positions, token, offsets, deadline)], each client held until released.
-        groups = self._acquire_all(keys)
+        groups = (
+            self._try_reuse_lookup_leases(pending)
+            if getattr(self, "reuse_lookup_lease", False) and mode != "evict"
+            else None
+        )
+        reused_lease = groups is not None
+        if groups is None:
+            groups = self._acquire_all(keys)
         t2 = time.perf_counter()
         renewals = 0
         batch = None
@@ -1025,6 +1128,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             indices_ms=_ms(t0, t_indices),
             forward_ms=_ms(t3, t_forward),
             lease_ms=_ms(t1, t2),
+            reused_lease=reused_lease,
             read_ms=_ms(t2, t5),
             build_ms=_ms(t2, t3),
             submit_ms=_ms(t_forward, t4),
@@ -1129,31 +1233,119 @@ class EGMDirectLinker(UnifiedCacheLinker):
             logger.error("EGM copy left %s: %s", status.state.value, status.error)
         return status
 
+    def _try_reuse_lookup_leases(self, pending, margin_s=1.0):
+        """Build load pin groups from unexpired lookup leases without re-acquiring, or return None."""
+        popped = [(rid, self._pop_lookup_lease(rid)) for rid in pending]
+        all_cached = [entry for _, entries in popped if entries for entry in entries]
+        if any(not entries for _, entries in popped):
+            if all_cached:
+                self._release_cached_leases(all_cached)
+            return None
+        now = time.monotonic()
+        groups = []
+        used_tokens = set()
+        base = 0
+        try:
+            for (rid, entries), by_name in zip(popped, pending.values()):
+                req_keys = self._keys(by_name[PoolName.KV].keys)
+                by_key = {}
+                for entry in entries:
+                    store_id, leased_keys, token, offsets, deadline = entry
+                    if deadline <= now + margin_s:
+                        raise _LeaseMiss
+                    for k, off in zip(leased_keys, offsets):
+                        by_key.setdefault(k, (entry, off))
+                per_entry = OrderedDict()
+                for local_i, k in enumerate(req_keys):
+                    hit = by_key.get(k)
+                    if hit is None:
+                        raise _LeaseMiss
+                    entry, off = hit
+                    rec = per_entry.setdefault(id(entry), (entry, [], []))
+                    rec[1].append(base + local_i)
+                    rec[2].append(off)
+                for entry, pos_list, off_list in per_entry.values():
+                    store_id, _, token, _, deadline = entry
+                    client = self.stores.hold(store_id)
+                    if client is None:
+                        raise _LeaseMiss
+                    groups.append(
+                        (
+                            client,
+                            np.asarray(pos_list, dtype=np.int64),
+                            token,
+                            off_list,
+                            deadline,
+                        )
+                    )
+                    used_tokens.add((store_id, token))
+                base += len(req_keys)
+        except _LeaseMiss:
+            for client, _, _, _, _ in groups:
+                self.stores.unhold(client)
+            if all_cached:
+                self._release_cached_leases(all_cached)
+            return None
+        unused = [e for e in all_cached if (e[0], e[2]) not in used_tokens]
+        if unused:
+            self._release_cached_leases(unused)
+        return groups
+
     def _acquire_all(self, keys):
         """Pin every page on the store the lookup found it in; all-or-nothing."""
         by_store = OrderedDict()
         for i, key in enumerate(keys):
             by_store.setdefault(self._routes.get(key, self.write_id), []).append(i)
+        items = list(by_store.items())
+
+        def acquire_one(item):
+            store_id, pos = item
+            client = self.stores.hold(store_id)
+            if client is None:
+                return store_id, pos, None, RuntimeError(
+                    f"EGM store {store_id} is no longer connected"
+                )
+            try:
+                lease = client.acquire([keys[i] for i in pos], self.lease_ttl_ms)
+            except BaseException as error:
+                self.stores.unhold(client)
+                return store_id, pos, None, error
+            if lease is None:
+                self.stores.unhold(client)
+                return store_id, pos, None, RuntimeError(
+                    f"EGM objects evicted before load ({len(pos)} pages on {store_id})"
+                )
+            token, offsets, deadline = lease
+            return (
+                store_id,
+                pos,
+                (client, np.asarray(pos, dtype=np.int64), token, offsets, deadline),
+                None,
+            )
+
+        pool = getattr(self, "_fanout_pool", None)
+        if getattr(self, "parallel_acquire", False) and len(items) > 1 and pool is not None:
+            results = list(pool.map(acquire_one, items))
+            groups, first_err = [], None
+            for _, _, group, err in results:
+                if group is not None:
+                    groups.append(group)
+                elif first_err is None:
+                    first_err = err
+            if first_err is not None:
+                for client, _, token, _, _ in groups:
+                    self._release_quietly(client, token)
+                    self.stores.unhold(client)
+                raise first_err
+            return groups
+
         groups = []
         try:
-            for store_id, pos in by_store.items():
-                client = self.stores.hold(store_id)
-                if client is None:
-                    raise RuntimeError(f"EGM store {store_id} is no longer connected")
-                try:
-                    lease = client.acquire([keys[i] for i in pos], self.lease_ttl_ms)
-                except BaseException:
-                    self.stores.unhold(client)
-                    raise
-                if lease is None:
-                    self.stores.unhold(client)
-                    raise RuntimeError(
-                        f"EGM objects evicted before load ({len(pos)} pages on {store_id})"
-                    )
-                token, offsets, deadline = lease
-                groups.append(
-                    (client, np.asarray(pos, dtype=np.int64), token, offsets, deadline)
-                )
+            for item in items:
+                _, _, group, err = acquire_one(item)
+                if err is not None:
+                    raise err
+                groups.append(group)
         except BaseException:
             for client, _, token, _, _ in groups:
                 self._release_quietly(client, token)
@@ -1405,6 +1597,20 @@ class EGMDirectLinker(UnifiedCacheLinker):
         while len(self._offloaded) > _ROUTE_CACHE_KEYS:
             self._offloaded.popitem(last=False)
 
+    def _should_touch_store(self, store_id, client):
+        gate = getattr(self, "touch_gate", "always")
+        if gate in ("always", None, False, 0, 0.0):
+            return True
+        evicting = getattr(self, "_store_evicting", {}).get(store_id, False) or getattr(
+            client, "evicting", False
+        )
+        if gate == "evict":
+            return evicting
+        if evicting:
+            return True
+        usage = getattr(self, "_store_usage", {}).get(store_id, 0.0)
+        return usage >= float(gate)
+
     def _touch_stored(self, keys):
         """One touch per store known to hold pages of the prefix; unknown pages are skipped."""
         by_store = OrderedDict()
@@ -1412,24 +1618,43 @@ class EGMDirectLinker(UnifiedCacheLinker):
             store_id = self._offloaded.get(key) or self._routes.get(key)
             if store_id is not None:
                 by_store.setdefault(store_id, []).append(key)
-        touched = 0
+
+        targets = []
+        skipped = 0
         for store_id, store_keys in by_store.items():
             client = self.stores.hold(store_id)
             if client is None:
                 continue
+            if not self._should_touch_store(store_id, client):
+                self.stores.unhold(client)
+                skipped += 1
+                continue
+            targets.append((store_id, client, store_keys))
+
+        def touch_one(item):
+            store_id, client, store_keys = item
             try:
-                touched += client.touch(store_keys)
+                return client.touch(store_keys)
             except (ConnectionError, RuntimeError) as error:
                 self._audit("touch_failed", store=store_id, error=str(error))
+                return 0
             finally:
                 self.stores.unhold(client)
+
+        pool = getattr(self, "_fanout_pool", None)
+        if getattr(self, "parallel_touch", False) and len(targets) > 1 and pool is not None:
+            touched = sum(pool.map(touch_one, targets))
+        else:
+            touched = sum(touch_one(item) for item in targets)
+
         self.stats["touch"] += 1
         self._audit(
             "touch",
             pages=len(keys),
             located=sum(len(k) for k in by_store.values()),
             touched=touched,
-            stores=len(by_store),
+            stores=len(targets),
+            skipped_stores=skipped,
         )
 
     def num_completed_offloads(self):
@@ -1443,6 +1668,14 @@ class EGMDirectLinker(UnifiedCacheLinker):
     def reset(self):
         self.pending_loads.clear()
         self.broadcast_loads.clear()
+        lock = getattr(self, "_lookup_leases_lock", None)
+        leases = getattr(self, "_lookup_leases", None)
+        if lock is not None and leases is not None:
+            with lock:
+                leftover = [e for entries in leases.values() for e in entries]
+                leases.clear()
+            if leftover:
+                self._release_cached_leases(leftover)
         self.load_queue.join()
         self.offload_queue.join()
         while True:
