@@ -622,7 +622,9 @@ class _Batch:
         "public",
         "regions",
         "events",
+        "extra_events",
         "recorded",
+        "last_on_stream",
         "unrecorded",
         "keepalive",
         "destinations",
@@ -636,7 +638,9 @@ class _Batch:
         self.public = public
         self.regions = regions  # the _Regions this batch reads or writes
         self.events = []
+        self.extra_events = []  # internal sync events (e.g. multi-stream stage)
         self.recorded = []  # recorded[i]: group i is enqueued and its event recorded
+        self.last_on_stream = {}  # id(stream) -> last recorded group index on that stream
         self.unrecorded = False
         self.keepalive = []
         self.destinations = destinations  # [(buffer set, sorted dst pages)] per group
@@ -754,16 +758,21 @@ class KvPeerReader:
         device: int,
         *,
         num_blocks: int = 64,
+        num_read_streams: int = 1,
         debug_check: bool = False,
         copy_engine_writes: bool = False,
         _ops=None,
     ):
         self.device = _checked_int(device, "device")
         _checked_int(num_blocks, "num_blocks", 1)
+        _checked_int(num_read_streams, "num_read_streams", 1)
         self._debug_check = bool(debug_check)
         self._copy_engine_writes = bool(copy_engine_writes)
         self._ops = _ops if _ops is not None else _CudaOps(num_blocks=num_blocks)
         self._stream = self._ops.new_stream(self.device)
+        self._read_streams = [self._stream] + [
+            self._ops.new_stream(self.device) for _ in range(num_read_streams - 1)
+        ]
         self._ops.warmup(self._stream, load=True)
         self._write_stream = None  # made by the first writable import
         self._pid = os.getpid()
@@ -910,13 +919,14 @@ class KvPeerReader:
             raise PeerReadBusy(f"batch is {item.state.value}; it cannot be released")
         if item.waiters:
             raise PeerReadBusy("a thread is still waiting on the batch")
+        all_events = item.events + item.extra_events
         if (
             item.state == ReadState.SUCCESS
-            and len(self._events) + len(item.events) <= _MAX_POOLED_EVENTS
+            and len(self._events) + len(all_events) <= _MAX_POOLED_EVENTS
         ):
-            self._events.extend(item.events)  # all fired; recorded again before reuse
+            self._events.extend(all_events)  # all fired; recorded again before reuse
         else:
-            for event in item.events:
+            for event in all_events:
                 self._ops.destroy_event(event)
         self._retire(item)
         for region in item.regions:
@@ -1003,10 +1013,14 @@ class KvPeerReader:
             self._poll(item)
             if index < item.done or item.state != ReadState.IN_FLIGHT:
                 return
-            event = item.events[index]
+            if len(self._read_streams) > 1 and len(item.last_on_stream) > 1:
+                events = item.events[item.done : index + 1]
+            else:
+                events = [item.events[index]]
             item.waiters += 1  # keeps release() from destroying or recycling it
         try:
-            self._ops.sync_event(event)  # its outcome is read back by _poll
+            for event in events:
+                self._ops.sync_event(event)  # its outcome is read back by _poll
         finally:
             with self._lock:
                 item.waiters -= 1
@@ -1302,7 +1316,7 @@ class KvPeerReader:
                     batch.error = f"enqueue failed without draining: {error!r}"
                     error.add_note("the read did not drain; the reader is fail-stopped")
                 else:
-                    for event in batch.events:
+                    for event in batch.events + batch.extra_events:
                         ops.destroy_event(event)
                 raise
 
@@ -1316,10 +1330,46 @@ class KvPeerReader:
             uploaded.append(buffer_set)
         if self._debug_check:
             self._debug_before_launch(stream, batch, plans, pages, views)
-        for index, (plan, (peer, local)) in enumerate(zip(plans, pages)):
-            self._enqueue_group(
-                stream, batch, index, _views(plan, views[peer], views[local])
-            )
+        use_multi = (
+            plans[0].buffer_set.load
+            and len(self._read_streams) > 1
+            and len(batch.regions) > 1
+        )
+        if not use_multi:
+            for index, (plan, (peer, local)) in enumerate(zip(plans, pages)):
+                self._enqueue_group(
+                    stream, batch, index, _views(plan, views[peer], views[local])
+                )
+                batch.keepalive.append(plan.buffer_set.tables)
+            return
+
+        # Distribute groups across read streams by source region so distinct remote
+        # EGM slabs stream concurrently while each slab stays serialized on one stream.
+        # Secondary streams wait on ``stream`` right after stage() (before any kernel
+        # launches on ``stream``) so copies across regions overlap fully.
+        region_stream = {}
+        group_streams = []
+        for plan in plans:
+            rkey = next(iter(plan.buffer_set.regions))
+            g_stream = region_stream.get(rkey)
+            if g_stream is None:
+                g_stream = self._read_streams[
+                    len(region_stream) % len(self._read_streams)
+                ]
+                region_stream[rkey] = g_stream
+            group_streams.append(g_stream)
+        waited = {id(stream)}
+        for g_stream in group_streams:
+            if id(g_stream) not in waited:
+                self._ops.wait_stream(g_stream, stream)
+                waited.add(id(g_stream))
+        for index, (plan, (peer, local), g_stream) in enumerate(
+            zip(plans, pages, group_streams)
+        ):
+            with self._ops.current(g_stream):
+                self._enqueue_group(
+                    g_stream, batch, index, _views(plan, views[peer], views[local])
+                )
             batch.keepalive.append(plan.buffer_set.tables)
 
     def _debug_describe(self, batch: _Batch, plans) -> str:
@@ -1395,11 +1445,19 @@ class KvPeerReader:
                 batch.unrecorded = True  # launches no event covers: drain unknowable
                 raise
             batch.recorded[index] = True
+            batch.last_on_stream[id(stream)] = index
 
     def _drain(self, batch: _Batch) -> int:
         """Wait for everything this batch enqueued; 0 means it has stopped touching memory."""
         if batch.unrecorded:
             return -1
+        if batch.last_on_stream:
+            first_err = 0
+            for idx in batch.last_on_stream.values():
+                code = self._ops.sync_event(batch.events[idx])
+                if code != 0 and first_err == 0:
+                    first_err = code
+            return first_err
         recorded = [i for i, done in enumerate(batch.recorded) if done]
         return self._ops.sync_event(batch.events[recorded[-1]]) if recorded else 0
 

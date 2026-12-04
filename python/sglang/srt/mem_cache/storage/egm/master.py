@@ -31,14 +31,18 @@ Control is line-delimited JSON over TCP with the job secret, as in
 """
 
 import argparse
+import hashlib
 import json
 import os
 import signal
 import socket
 import socketserver
+import struct
 import threading
 import time
 from collections import Counter
+
+import msgspec
 
 HEARTBEAT_S = 1.0
 # Same two-stage liveness as the Mooncake master (10 s suspect, 30 s offline).
@@ -46,6 +50,21 @@ SUSPECT_S = 10.0
 OFFLINE_S = 30.0
 
 ACTIVE, SUSPECT = "active", "suspect"
+_MSGPACK_MAGIC = b"MSGP"
+_LEN_STRUCT = struct.Struct(">I")
+
+
+def _read_exact(stream, n):
+    buf = stream.read(n)
+    if not buf or len(buf) < n:
+        return b""
+    return buf
+
+
+def _compact_key(key):
+    if isinstance(key, bytes):
+        return key
+    return hashlib.blake2b(key.encode(), digest_size=16).digest()
 
 
 class StaleStore(Exception):
@@ -100,14 +119,23 @@ class Directory:
     """Thread-safe master state; the socket server is a thin shell around it."""
 
     def __init__(
-        self, *, suspect_s=SUSPECT_S, offline_s=OFFLINE_S, clock=time.monotonic
+        self,
+        *,
+        suspect_s=SUSPECT_S,
+        offline_s=OFFLINE_S,
+        clock=time.monotonic,
+        compact_keys=False,
     ):
         self.suspect_s, self.offline_s, self.clock = suspect_s, offline_s, clock
+        self.compact_keys = bool(compact_keys)
         self.lock = threading.Lock()
         self.members = {}  # store_id -> _Member
         self.holders = {}  # key -> [store_id], in report order
         self.cluster_uuid = None  # NVLink domain of the first store with one
         self.stats = Counter()
+
+    def _norm_keys(self, keys):
+        return [_compact_key(k) for k in keys] if self.compact_keys else keys
 
     # ---- membership ----
 
@@ -161,13 +189,13 @@ class Directory:
             self.stats["report_keys"] += len(add) + len(delete)
 
     def _add(self, member, keys):
-        for key in keys:
+        for key in self._norm_keys(keys):
             if key not in member.keys:
                 member.keys.add(key)
                 self.holders.setdefault(key, []).append(member.store_id)
 
     def _delete(self, member, keys):
-        for key in keys:
+        for key in self._norm_keys(keys):
             if key in member.keys:
                 member.keys.discard(key)
                 self._unhold(key, member.store_id)
@@ -230,7 +258,7 @@ class Directory:
                     member.host != host,
                 )
             store_ids, index, pages = [], {}, []
-            for key in keys:
+            for key in self._norm_keys(keys):
                 live = [s for s in self.holders.get(key, ()) if s in rank]
                 if not live:
                     if prefix:
@@ -296,8 +324,35 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         directory, secret = self.server.directory, self.server.secret
         authenticated = secret is None
-        for line in self.rfile:
-            req = json.loads(line)
+        first = self.rfile.read(1)
+        if not first:
+            return
+        msgpack = False
+        first_line = None
+        if first == _MSGPACK_MAGIC[:1]:
+            rest = _read_exact(self.rfile, len(_MSGPACK_MAGIC) - 1)
+            if first + rest == _MSGPACK_MAGIC:
+                msgpack = True
+            else:
+                first_line = first + rest + self.rfile.readline()
+        else:
+            first_line = first + self.rfile.readline()
+
+        while True:
+            if msgpack:
+                hdr = _read_exact(self.rfile, _LEN_STRUCT.size)
+                if not hdr:
+                    return
+                payload = _read_exact(self.rfile, _LEN_STRUCT.unpack(hdr)[0])
+                if not payload:
+                    return
+                req = msgspec.msgpack.decode(payload)
+            else:
+                line = first_line if first_line is not None else self.rfile.readline()
+                first_line = None
+                if not line:
+                    return
+                req = json.loads(line)
             op = req.pop("op", None)
             try:
                 if op == "hello":
@@ -315,7 +370,11 @@ class _Handler(socketserver.StreamRequestHandler):
                 response = dict(ok=False, stale=True, error=str(error))
             except Exception as error:  # noqa: BLE001 - reported to the client
                 response = dict(ok=False, error=f"{type(error).__name__}: {error}")
-            self.wfile.write(json.dumps(response).encode() + b"\n")
+            if msgpack:
+                out = msgspec.msgpack.encode(response)
+                self.wfile.write(_LEN_STRUCT.pack(len(out)) + out)
+            else:
+                self.wfile.write(json.dumps(response).encode() + b"\n")
             self.wfile.flush()
             if not authenticated:
                 return
@@ -373,12 +432,14 @@ class _TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 class MasterClient:
     """One persistent connection per thread; raises ConnectionError when the master is unreachable."""
 
-    def __init__(self, address, *, secret=None, timeout=5.0):
+    def __init__(self, address, *, secret=None, timeout=5.0, protocol="json"):
         if not address.startswith("tcp://"):
             raise ValueError(f"master address must be tcp://host:port, got {address!r}")
+        if protocol not in ("json", "msgpack"):
+            raise ValueError(f"unsupported master protocol {protocol!r}")
         host, port = address[len("tcp://") :].rsplit(":", 1)
         self.address, self._target, self.secret = address, (host, int(port)), secret
-        self.timeout = timeout
+        self.timeout, self.protocol = timeout, protocol
         self._local = threading.local()
 
     def _stream(self):
@@ -387,6 +448,8 @@ class MasterClient:
             sock = socket.create_connection(self._target, timeout=self.timeout)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             stream = sock.makefile("rwb")
+            if self.protocol == "msgpack":
+                stream.write(_MSGPACK_MAGIC)
             reply = self._call(stream, dict(op="hello", secret=self.secret))
             if not reply["ok"]:
                 sock.close()
@@ -394,8 +457,18 @@ class MasterClient:
             self._local.stream = stream
         return stream
 
-    @staticmethod
-    def _call(stream, request):
+    def _call(self, stream, request):
+        if self.protocol == "msgpack":
+            payload = msgspec.msgpack.encode(request)
+            stream.write(_LEN_STRUCT.pack(len(payload)) + payload)
+            stream.flush()
+            hdr = _read_exact(stream, _LEN_STRUCT.size)
+            if not hdr:
+                raise ConnectionError("EGM master closed the connection")
+            body = _read_exact(stream, _LEN_STRUCT.unpack(hdr)[0])
+            if not body:
+                raise ConnectionError("EGM master closed the connection")
+            return msgspec.msgpack.decode(body)
         stream.write(json.dumps(request).encode() + b"\n")
         stream.flush()
         line = stream.readline()
@@ -430,11 +503,13 @@ class MasterClient:
             self._local.stream = None
 
 
-def serve(*, bind, secret, suspect_s=SUSPECT_S, offline_s=OFFLINE_S):
+def serve(*, bind, secret, suspect_s=SUSPECT_S, offline_s=OFFLINE_S, compact_keys=False):
     """Start a master in background threads; returns (server, directory). Used by main() and tests."""
     host, port = bind.rsplit(":", 1)
     server = _TcpServer((host, int(port)), _Handler)
-    directory = Directory(suspect_s=suspect_s, offline_s=offline_s)
+    directory = Directory(
+        suspect_s=suspect_s, offline_s=offline_s, compact_keys=compact_keys
+    )
     server.directory, server.secret = directory, secret
 
     def sweeper():
@@ -467,10 +542,19 @@ def main():
         default=0,
         help="also append stats lines every N s",
     )
+    p.add_argument(
+        "--compact-keys",
+        action="store_true",
+        help="hash directory keys to 16-byte digests to cut master RAM and lookup cost",
+    )
     args = p.parse_args()
     secret = open(args.secret_file).read().strip()
     server, directory = serve(
-        bind=args.tcp, secret=secret, suspect_s=args.suspect_s, offline_s=args.offline_s
+        bind=args.tcp,
+        secret=secret,
+        suspect_s=args.suspect_s,
+        offline_s=args.offline_s,
+        compact_keys=args.compact_keys,
     )
 
     def stop(*_):

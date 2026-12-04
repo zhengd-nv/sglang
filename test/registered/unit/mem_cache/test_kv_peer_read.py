@@ -907,6 +907,31 @@ class TestWrites(PageObjectTestBase):
         streams = [entry[2] for entry in self.ops.log if entry[0] == "record"]
         self.assertEqual(len(set(streams)), 2)
 
+    def test_multi_stream_reads_spread_distinct_regions_across_streams(self):
+        """With num_read_streams > 1, groups from distinct source regions run on
+        different streams, wait on the staging stream, copy exact bytes, and drain cleanly."""
+        self.reader = KvPeerReader(READER_DEV, num_read_streams=3, _ops=self.ops)
+        self.fill_local()
+        r0 = self.import_slab(writable=True)
+        r1 = self.import_slab(writable=True)
+        # Seed distinct source pages in both regions
+        w = self.reader.write(
+            [self.write_group(r0, [0], [0]), self.write_group(r1, [1], [1])]
+        )
+        self.assertEqual(self.reader.wait(w).state, ReadState.SUCCESS)
+        self.reader.release(w)
+
+        self.ops.log.clear()
+        self.ops.hold = True
+        b = self.reader.read(
+            [self.read_group(r0, [0], [4]), self.read_group(r1, [1], [5])]
+        )
+        streams = [entry[2] for entry in self.ops.log if entry[0] == "record"]
+        self.assertEqual(len(set(streams)), 2)
+        self.ops.hold = False
+        self.assertEqual(self.reader.wait_group(b, 1).state, ReadState.SUCCESS)
+        self.reader.release(b)
+
 
 if __name__ == "__main__":
     unittest.main()

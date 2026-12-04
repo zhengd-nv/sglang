@@ -512,5 +512,48 @@ class TestParallelAcquireAndLeaseReuse(unittest.TestCase):
         self.assertEqual(store.status()["evicted"], 1)
 
 
+class TestMasterCompactProtocol(unittest.TestCase):
+    def test_json_and_msgpack_clients_share_compact_key_directory(self):
+        from sglang.srt.mem_cache.storage.egm.master import MasterClient, serve
+
+        server, directory = serve(
+            bind="127.0.0.1:0", secret="s3cr3t", compact_keys=True
+        )
+        port = server.server_address[1]
+        addr = f"tcp://127.0.0.1:{port}"
+        c_json = MasterClient(addr, secret="s3cr3t", protocol="json")
+        c_mp = MasterClient(addr, secret="s3cr3t", protocol="msgpack")
+        try:
+            c_json.rpc(
+                "register",
+                store_id="s0",
+                address="tcp://127.0.0.1:29600",
+                host="h0",
+                numa=0,
+                cluster_uuid="dom0",
+                epoch=1,
+                capacity=1024,
+            )
+            c_mp.rpc(
+                "report",
+                store_id="s0",
+                epoch=1,
+                add=["ns:k0", "ns:k1"],
+                status=dict(free=512, objects=2, evicted=1),
+            )
+            # Both JSON and msgpack clients resolve the exact same compact 16B keys
+            for client in (c_json, c_mp):
+                got = client.rpc("lookup", keys=["ns:k0", "ns:k1", "ns:missing"], host="h0", numa=0)
+                self.assertEqual(got["stores"], ["s0"])
+                self.assertEqual(got["pages"], [0, 0])
+            members = c_mp.rpc("members")
+            self.assertEqual(members[0]["evicted"], 1)
+            self.assertTrue(all(isinstance(k, bytes) and len(k) == 16 for k in directory.holders))
+        finally:
+            c_json.close()
+            c_mp.close()
+            server.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

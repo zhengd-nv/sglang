@@ -320,9 +320,11 @@ class EGMDirectLinker(UnifiedCacheLinker):
             "fault_dir",
             "read_only",
             "master",
+            "master_protocol",
             "refresh_s",
             "broadcast",
             "num_blocks",
+            "num_read_streams",
             "layers_per_group",
             "single_group_bytes",
             "no_spill",
@@ -376,6 +378,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.prefix = self._key_prefix(config["namespace"])
         # copy_mode is accepted for old launch configs; kv_peer_read has one copy path.
         self.num_blocks = int(config.get("num_blocks", 64))
+        self.num_read_streams = int(config.get("num_read_streams", 1))
         # "auto": a load up to single_group_bytes reads every layer in one group (each group costs
         # Python-side host time that a small, CPU-bound prefill feels), a larger one 4 layers per group
         # so the forward can start before the whole copy lands (measured on Qwen2-1.5B, M19d).
@@ -445,10 +448,15 @@ class EGMDirectLinker(UnifiedCacheLinker):
             else None
         )
         self.master = None
+        self.master_protocol = config.get("master_protocol", "json")
         if config.get("master"):
             from .master import MasterClient
 
-            self.master = MasterClient(config["master"], secret=self.secret)
+            self.master = MasterClient(
+                config["master"],
+                secret=self.secret,
+                protocol=self.master_protocol,
+            )
         start = time.perf_counter()
         self.domain = (
             cluster_uuid()
@@ -461,6 +469,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.reader = KvPeerReader(
             self.device,
             num_blocks=self.num_blocks,
+            num_read_streams=self.num_read_streams,
             debug_check=self.debug_sync,
             copy_engine_writes=self.write_copy_engine,
         )
@@ -543,6 +552,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             broadcast=self.broadcaster is not None,
             data_plane="kv_peer_read",
             num_blocks=self.num_blocks,
+            num_read_streams=self.num_read_streams,
             write_copy_engine=self.write_copy_engine,
             layers_per_group="auto"
             if self._auto_groups
