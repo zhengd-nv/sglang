@@ -25,13 +25,29 @@
 
 ## 2. 路由选择与迁移条件
 
+### 2.1 文中路由策略说明
+
+多机推理中，**P2C（Power of Two Choices）** 指每次路由随机抽取 2 台候选 Engine 比较负载并选较轻的一台：无需全局扫描即可分散流量，且放弃前缀亲和后迁移率趋近 `(N−1)/N`（4 节点约 71–75%）。本报告涉及的新旧两代路由器策略如下：
+
+| 策略简称 | 路由器与实现 | 核心机制 | 特点与适用场景 |
+|---|---|---|---|
+| `sgl_p2c` | 上游 `sgl-router`（`reorg power_of_two`） | 抽 2 台通过准入的 Engine，按 ZMQ 实时推送的 `LoadStat`（优先比预估 prefill 排队时长，其次比等待未命中 token、等待/运行请求数，平局看在途数）选较轻者 | 无 5 s 轮询滞后、同时具备 token 感知；适合高迁移均衡、扩缩容或故障切换 |
+| `sgl_ca_tok` | 上游 `sgl-router`（`reorg cache_aware --affinity-mode balanced --affinity-balanced-by prefill-tokens`） | 订阅 Engine KV 事件维护前缀树，先找最长前缀命中机，同时用 P2C 挑一台备选闲机；仅当亲和机接下本请求后的待算 prefill token（`pending_prefill_tokens + uncached_tokens`）显著高于备选机（同时超绝对差与倍数阈值）时改派，否则粘住原机 HBM | 兼顾 HBM 亲和与过载溢出（约 15–17% 重请求迁移由 L2 接住），实测吞吐与尾延迟最优 |
+| `sgl_load` | 上游 `sgl-router`（`load_based`） | 基于实时 `LoadStat` 与近期派发记录对全部 Engine 做相对负载打分，直接选当前最轻的 Engine（不抽样、无前缀亲和） | 全局选最轻，但无 P2C 随机打散时在突发到达下易向单台闲机轻微集中 |
+| `p2c_tokens` | 旧 `sglang_router` 0.3.2（`power_of_two` + `tokens`） | 抽 2 台比较 router 每 5 秒 HTTP 轮询拉取的 Engine 总 token 占用（已用 KV + 排队 token），选较轻者 | 具备 token 感知，但 5 秒旧快照不更新，高压下引发严重惊群震荡（stale-load herding） |
+| `least_requests` | 旧 `sglang_router` 0.3.2（`power_of_two` + `least_requests`） | 按 router 侧实时统计的在途请求数选最少的 Engine | 无 5 s 轮询滞后，但对请求长度与 KV 占用盲视，多机长短请求混杂时易严重失衡 |
+| `cache_aware` | 旧 `sglang_router` 0.3.2 | 前缀树最长匹配粘住原机；仅在各机在途请求数差超默认阈值（`abs=64, rel=1.5`）时才改派 | 稳态多轮下几乎不触发改派（0–1% 迁移），基本不用 L2 |
+| `random` | 旧 `sglang_router` 0.3.2 | 完全随机选机，无亲和与负载反馈 | 用于 2 节点写满专项制造稳定约 50% 迁移率；高饱和下缺乏回拉力 |
+
+### 2.2 实测对比与选型建议
+
 在多轮闭环稳态下，**路由策略对吞吐与尾延迟的影响显著大于后端差异**，而消除路由器负载滞后是释放 L2 共享收益的前提：
 
 - **必须同时具备实时负载反馈与 token 感知**：旧版 `sglang_router` 0.3.2 中，`p2c_tokens` 每 5 秒轮询一次负载，高压下引发严重惊群震荡（99.3% 重拥塞时刻存在空闲 Engine）；而无 5 秒轮询但缺 token 感知的 `least_requests` 在四节点 C=128 上吞吐反而跌至 2,845 tok/s（−17%）、排队均值飙升至 11.7–12.0 s。
 - **纯净上游 `sgl-router` 彻底压平惊群**：引擎端启用 `--kv-events-config` 与 `--load-publish-endpoint auto` 经 ZMQ 实时推送 `LoadStat` 后，同为约 72% 高迁移的 `sgl_p2c` 相对旧 0.3.2 `p2c_tokens` 吞吐 **+6.6%**（3,647 vs 3,421 tok/s）、排队均值 **−68%**（1.24 vs 3.5–4.2 s）、TTFT p90 **−61%**（5.33 vs 12–15 s），重拥塞时刻存在空闲 peer 的比例从 **99.3% 降至 11–24%**。
-- **推荐路由形态**：若业务需完全放弃亲和（高迁移均衡、扩缩容、滚动升级或故障切换），选 **`sgl_p2c`**；若追求兼顾最高吞吐与最低尾延迟，选 **`sgl_ca_tok`**（`cache_aware --affinity-mode balanced --affinity-balanced-by prefill-tokens`），平时粘住 HBM、仅在 prefill token 过载时精准迁移并由共享 L2 接住。
+- **推荐路由形态**：若业务需完全放弃亲和（高迁移均衡、扩缩容、滚动升级或故障切换），选 **`sgl_p2c`**；若追求兼顾最高吞吐与最低尾延迟，选 **`sgl_ca_tok`**，平时粘住 HBM、仅在 prefill token 过载时精准迁移并由共享 L2 接住。
 
-**表 2：四节点 C=128（900 s）各路由器与策略实测汇总（EGM 后端）**
+**表 2：四节点 C=128（900 s）各路由器与策略实测汇总**
 
 | 路由器与策略 | 迁移率 | 完成请求 | 输出吞吐（tok/s） | TTFT p50 / p90（ms） | 排队均值（s） | 重拥塞含空闲 peer 占比 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -93,4 +109,4 @@
 | 复测 R1 / R4 | 3,474 / 3,424 | 4,085 / 4,102 | 74.1% / 73.6% | 0.73–0.87 / 12.0–12.2 | 255.2 / 253.8 | 25.16 / 24.91 | 3.48–3.67 / 11.3–11.6 |
 
 - 分窗核对（300–600 s 最高压段）：七臂中所有 E 臂的迁移轮 prefill p50（首批 266–279 ms、复测 255–266 ms）均低于所有 R 臂（323 ms、302–303 ms），低 14–16%。
-- 其余旧路由离线模拟：`round_robin` 迁移 73.9%、请求 max/min 1.00×；`bucket` 峰值 token max/min 达 6.7–9.7×，不适合做主对比；四节点 v1 `cache_aware` 运行中摘除 1/4 Engine 仅迁走 13–21 轮（E / R 吞吐 1,856 / 1,846 tok/s）。
+- 其余旧路由离线模拟：`round_robin`（固定顺序轮询请求数）迁移 73.9%、请求 max/min 1.00×；`bucket`（按输入长度分桶）峰值 token max/min 达 6.7–9.7×，不适合做主对比；四节点 v1 `cache_aware` 运行中摘除 1/4 Engine 仅迁走 13–21 轮（E / R 吞吐 1,856 / 1,846 tok/s）。
