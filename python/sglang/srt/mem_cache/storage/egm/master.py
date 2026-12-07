@@ -23,8 +23,9 @@ offsets or allocation generations.
   caller already tried. Free bytes come from the last report, minus what was
   placed since, so concurrent writers spread out between heartbeats.
 
-Control is line-delimited JSON over TCP with the job secret, as in
-``service.py``. Usage::
+Control is length-prefixed ``msgspec`` msgpack (default) or line-delimited JSON
+over TCP with the job secret (auto-detected per connection on the same port).
+Usage::
 
     python -m sglang.srt.mem_cache.storage.egm.master --tcp 0.0.0.0:29700 \\
         --secret-file /shared/job/egm.secret
@@ -124,7 +125,7 @@ class Directory:
         suspect_s=SUSPECT_S,
         offline_s=OFFLINE_S,
         clock=time.monotonic,
-        compact_keys=False,
+        compact_keys=True,
     ):
         self.suspect_s, self.offline_s, self.clock = suspect_s, offline_s, clock
         self.compact_keys = bool(compact_keys)
@@ -432,7 +433,7 @@ class _TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 class MasterClient:
     """One persistent connection per thread; raises ConnectionError when the master is unreachable."""
 
-    def __init__(self, address, *, secret=None, timeout=5.0, protocol="json"):
+    def __init__(self, address, *, secret=None, timeout=5.0, protocol="msgpack"):
         if not address.startswith("tcp://"):
             raise ValueError(f"master address must be tcp://host:port, got {address!r}")
         if protocol not in ("json", "msgpack"):
@@ -503,7 +504,7 @@ class MasterClient:
             self._local.stream = None
 
 
-def serve(*, bind, secret, suspect_s=SUSPECT_S, offline_s=OFFLINE_S, compact_keys=False):
+def serve(*, bind, secret, suspect_s=SUSPECT_S, offline_s=OFFLINE_S, compact_keys=True):
     """Start a master in background threads; returns (server, directory). Used by main() and tests."""
     host, port = bind.rsplit(":", 1)
     server = _TcpServer((host, int(port)), _Handler)
@@ -544,8 +545,9 @@ def main():
     )
     p.add_argument(
         "--compact-keys",
-        action="store_true",
-        help="hash directory keys to 16-byte digests to cut master RAM and lookup cost",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="hash directory keys to 16-byte digests to cut master RAM and lookup cost (default: enabled)",
     )
     args = p.parse_args()
     secret = open(args.secret_file).read().strip()

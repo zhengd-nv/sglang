@@ -44,16 +44,23 @@ Linker settings (`linker_extra_config`):
 | Key | Meaning |
 |---|---|
 | `stores` | Store addresses: a Unix socket path or `tcp://host:port`. Required. |
-| `write_store` | Index into `stores` that offloads go to (default 0). |
+| `write_store` | Index into `stores` that offloads go to first (default 0). |
+| `write_stores` | Indices into `stores` that offloads fill in order and take turns evicting (default `[write_store]`; list every local NUMA store on multi-NUMA hosts so spill-over stores keep rotating). |
 | `master` | Domain master address (`tcp://host:port`). Lookups and pre-write dedup become one master RPC, the Engine connects to every store the master lists, and pages that do not fit the write store go to a store the master places them on. Falls back to asking every store when the master is down. |
+| `master_protocol` | Wire protocol for `master`: `"msgpack"` (default, length-prefixed `msgspec`) or `"json"`. The master auto-detects both on the same port and defaults to `--compact-keys` (16-byte key digests). |
 | `refresh_s` | With `master`: how often to poll store membership and re-import restarted stores (default 1.0 s). |
 | `secret_file` | Job secret for TCP stores. |
 | `namespace` | Part of every key; must differ between models or weight versions. Required. |
 | `read_only` | Restore only, never offload. |
 | `broadcast` | Replicated pools (MLA / DSA) under TP: rank 0 reads and broadcasts each layer to the other ranks, so the store's entry GPU sends one copy per Engine. |
 | `lease_ttl_ms` | Read pin deadline; a load that outlives it is abandoned and the request is recomputed. |
+| `pin_on_lookup` | Lease matched pages during lookup so they survive until load (default `true`). |
+| `reuse_lookup_lease` | Cache lookup leases per request and hand them off to load without a second acquire RPC, releasing immediately on load completion or cancel (default `true`). |
+| `parallel_acquire` / `parallel_touch` | Issue multi-store `acquire` and `touch` RPCs concurrently via the fanout pool (default `true`). |
+| `touch_prefix` / `touch_gate` | Refresh stored prefix heads after write-through so reused heads stay newer than tails (`touch_prefix` default `true`, `touch_gate` default `"evict"` skips all touch RPCs on stores that have not evicted). |
 | `audit_path` | Append per-lookup / load / offload timing as JSON lines. |
-| `num_blocks` | CTA budget of the copy kernel (default 64; 64 already reaches the ~210 GB/s C2C limit of an EGM source on GB200). |
+| `num_blocks` | CTA budget per copy kernel launch (default 16; saturates one EGM source's ~200 GB/s C2C link while keeping multi-stream CTA count within SM budgets). |
+| `num_read_streams` | CUDA streams used to parallelize reads across distinct source regions (default 6; single-source reads stay on one stream). |
 | `layers_per_group` | Layers per read group, or `"auto"` (default): a load up to `single_group_bytes` (128 MiB) reads every layer in one group, a larger one 4 layers per group. A layer completes when its group lands; fewer groups cut the Python-side host cost a small, CPU-bound prefill feels. |
 | `single_group_bytes` | Threshold for `layers_per_group: "auto"` (default 128 MiB). |
 
@@ -85,8 +92,9 @@ Linker settings (`linker_extra_config`):
   no capacity borrowing, and a restarted service is not re-imported by running
   Engines. A master fixes all three; one master handles the 36 stores of a full
   NVL72 domain (control plane measured, end to end only on two nodes).
-- Eviction is page-granular LRU and happens only in the writer's own store: it
-  can evict the head of a prefix and leave its tail stranded, and a store filled
-  by spill-over is never refreshed.
+- Eviction is page-granular LRU within the writer's configured `write_stores`:
+  `touch_prefix` (default on with `touch_gate="evict"`) keeps reused prefix
+  heads newer than later tails under eviction, and listing every local NUMA
+  store in `write_stores` keeps spill-over stores rotating.
 - A failed load is recomputed except under chunked prefill and PD prefill, where
   the request still fails with 503.

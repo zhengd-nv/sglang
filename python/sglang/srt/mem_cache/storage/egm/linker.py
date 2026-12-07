@@ -37,22 +37,30 @@ Placement and discovery:
   store in parallel and loads each page from the first store that holds it.
 
 Data plane: ``kv_peer_read``. Each store slab is imported once, writable, through
-one ``KvPeerReader`` per Engine process. A lookup on a reading rank already
-leases the pages it found (``pin_on_lookup``, like a Mooncake lookup): the lease
-is never released, it lapses after ``lease_ttl_ms``, and a request that waits
-longer is looked up, and leased, again when it is scheduled. Loads wait for the
-forward, pin every page (one lease per store), build the read plan, then submit one
-batch with read groups of ``layers_per_group`` layers per store ("auto": every layer in
-one group for a small load, else 4); layer ``l`` completes as soon as its group lands,
-so the forward overlaps the remaining layers. Three switches are off by default:
-``overlap_load_prep`` builds the read plan once the page indices exist and waits for
-the forward only before submitting; ``lease_renewals`` lets a load still running with a
-quarter of its pins left renew them; ``freeze_gc`` freezes GC at the first load or
-offload. Offloads run on their own thread: ``alloc`` (skips keys already stored), one
-write batch of whole page objects, ``commit``. With ``touch_prefix`` (off by default)
-each offloaded chain is followed, on the same thread, by one ``touch`` per store holding
-pages of its whole prefix, so a reused prefix's head stays newer than the tails written
-after it; pages served from the GPU cache otherwise never refresh their store copy.
+one ``KvPeerReader`` per Engine process (default ``num_read_streams=6`` and
+``num_blocks=16``, spreading multi-store reads across CUDA streams by source
+region while keeping CTA usage within SM budgets). A lookup on a reading rank
+already leases the pages it found (``pin_on_lookup``, default on, like a Mooncake
+lookup) and caches those leases per request (``reuse_lookup_lease``, default on)
+so ``_load_batch`` reuses them without a second acquire RPC and releases them
+immediately on load completion or cancellation; ``parallel_acquire`` (default on)
+issues multi-store acquire RPCs concurrently. Loads wait for the forward, reuse
+or pin every page (one lease per store), build the read plan, then submit one
+batch with read groups of ``layers_per_group`` layers per store ("auto": every
+layer in one group for a small load, else 4); layer ``l`` completes as soon as
+its group lands, so the forward overlaps the remaining layers. Three switches are
+off by default: ``overlap_load_prep`` builds the read plan once the page indices
+exist and waits for the forward only before submitting; ``lease_renewals`` lets a
+load still running with a quarter of its pins left renew them; ``freeze_gc``
+freezes GC at the first load or offload. Offloads run on their own thread:
+``alloc`` (skips keys already stored), one write batch of whole page objects,
+``commit``. With ``touch_prefix`` (default on, gated by ``touch_gate="evict"``
+and parallelized by ``parallel_touch``, default on) each offloaded chain is
+followed, on the same thread, by one ``touch`` per evicting store holding pages
+of its whole prefix, keeping a reused prefix's head newer than tails written
+after it while skipping all touch RPCs when stores are not evicting. Master RPCs
+default to binary ``msgspec`` msgpack (``master_protocol="msgpack"``) with
+automatic JSON fallback on the master.
 """
 
 import hashlib
@@ -377,8 +385,10 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self._init_tp(params, offload_rank=int(config.get("offload_rank", 0)))
         self.prefix = self._key_prefix(config["namespace"])
         # copy_mode is accepted for old launch configs; kv_peer_read has one copy path.
-        self.num_blocks = int(config.get("num_blocks", 64))
-        self.num_read_streams = int(config.get("num_read_streams", 1))
+        # 6 streams x 16 blocks (= 96 CTAs) saturates per-source C2C while parallelizing
+        # multi-store reads with low SM contention.
+        self.num_blocks = int(config.get("num_blocks", 16))
+        self.num_read_streams = int(config.get("num_read_streams", 6))
         # "auto": a load up to single_group_bytes reads every layer in one group (each group costs
         # Python-side host time that a small, CPU-bound prefill feels), a larger one 4 layers per group
         # so the forward can start before the whole copy lands (measured on Qwen2-1.5B, M19d).
@@ -410,14 +420,15 @@ class EGMDirectLinker(UnifiedCacheLinker):
         # A consumer-only Engine: restores from the store but never offloads to it.
         self.read_only = bool(config.get("read_only", False))
         # Only the rank that writes touches; the others would repeat its RPCs.
+        # Enabled by default with touch_gate="evict" (zero touch RPCs while stores are not evicting).
         self.wants_prefix_touch = (
-            bool(config.get("touch_prefix", False))
+            bool(config.get("touch_prefix", True))
             and self.offload_owner
             and not self.read_only
         )
-        # Gate prefix touches: "always" (default), "evict" (only stores that have evicted),
-        # or a usage ratio in (0, 1] (e.g. 0.85).
-        self.touch_gate = config.get("touch_gate", "always")
+        # Gate prefix touches: "evict" (default, only stores that have evicted),
+        # "always", or a usage ratio in (0, 1] (e.g. 0.85).
+        self.touch_gate = config.get("touch_gate", "evict")
         # key -> store an offload wrote it to or found it in; read by touch_prefix only.
         self._offloaded = OrderedDict()
         self._store_evicting = {}
@@ -427,11 +438,11 @@ class EGMDirectLinker(UnifiedCacheLinker):
         self.no_spill = bool(config.get("no_spill", False))
         self.debug_sync = bool(config.get("debug_sync", False))
         self.lease_ttl_ms = config.get("lease_ttl_ms")
-        # Parallelize multi-store acquire / touch RPCs via _fanout_pool (opt-in).
-        self.parallel_acquire = bool(config.get("parallel_acquire", False))
+        # Parallelize multi-store acquire / touch RPCs via _fanout_pool (default on).
+        self.parallel_acquire = bool(config.get("parallel_acquire", True))
         self.parallel_touch = bool(config.get("parallel_touch", self.parallel_acquire))
-        # Cache lookup leases per rid and reuse them in _load_batch instead of re-acquiring (opt-in).
-        self.reuse_lookup_lease = bool(config.get("reuse_lookup_lease", False))
+        # Cache lookup leases per rid and reuse them in _load_batch instead of re-acquiring (default on).
+        self.reuse_lookup_lease = bool(config.get("reuse_lookup_lease", True))
         self._lookup_leases_lock = threading.Lock()
         self._lookup_leases = {}
         # Like the Mooncake linker: build each load (rows, pins, read plan) once the page
@@ -448,7 +459,7 @@ class EGMDirectLinker(UnifiedCacheLinker):
             else None
         )
         self.master = None
-        self.master_protocol = config.get("master_protocol", "json")
+        self.master_protocol = config.get("master_protocol", "msgpack")
         if config.get("master"):
             from .master import MasterClient
 
